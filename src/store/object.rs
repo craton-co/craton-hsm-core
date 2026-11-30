@@ -406,13 +406,16 @@ impl StoredObject {
                     Some(params) => ct_bytes_eq(value, params),
                     None => 0,
                 },
-                _ => {
-                    if let Some(stored) = self.extra_attributes.get(attr_type) {
-                        ct_bytes_eq(stored, value)
-                    } else {
-                        0
-                    }
-                }
+                // Compare with what C_GetAttributeValue returns, so attributes
+                // kept in dedicated fields (CKA_VALUE, CKA_MODULUS,
+                // CKA_PUBLIC_EXPONENT, ...) are searchable, while a value
+                // read_attribute refuses (sensitive or non-extractable key
+                // material) never matches. Private-object visibility is
+                // checked by the caller.
+                _ => match crate::store::attributes::read_attribute(self, *attr_type, true) {
+                    Ok(Some(stored)) => ct_bytes_eq(&stored, value),
+                    _ => 0,
+                },
             };
             // Bitwise AND avoids boolean short-circuit optimization
             matched &= attr_match;
@@ -889,5 +892,28 @@ mod tests {
         assert_eq!(format!("{}", KeyLifecycleState::Deactivated), "Deactivated");
         assert_eq!(format!("{}", KeyLifecycleState::Compromised), "Compromised");
         assert_eq!(format!("{}", KeyLifecycleState::Destroyed), "Destroyed");
+    }
+
+    #[test]
+    fn matches_template_on_dedicated_field_attributes() {
+        let val = vec![0xA5u8; 32];
+        let mut key = StoredObject::new(1, CKO_SECRET_KEY);
+        key.key_material = Some(crate::store::key_material::RawKeyMaterial::new(val.clone()));
+        key.sensitive = false;
+        key.extractable = true;
+        assert!(key.matches_template(&[(CKA_VALUE, val.clone())]));
+        assert!(!key.matches_template(&[(CKA_VALUE, vec![0x5Au8; 32])]));
+        // A sensitive key's value must not be confirmable through a search.
+        key.sensitive = true;
+        assert!(!key.matches_template(&[(CKA_VALUE, val)]));
+
+        let mut rsa_pub = StoredObject::new(2, CKO_PUBLIC_KEY);
+        rsa_pub.modulus = Some(vec![0xC3; 256]);
+        rsa_pub.public_exponent = Some(vec![1, 0, 1]);
+        assert!(rsa_pub.matches_template(&[
+            (CKA_MODULUS, vec![0xC3; 256]),
+            (CKA_PUBLIC_EXPONENT, vec![1, 0, 1]),
+        ]));
+        assert!(!rsa_pub.matches_template(&[(CKA_PUBLIC_EXPONENT, vec![3])]));
     }
 }
