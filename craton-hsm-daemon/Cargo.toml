@@ -1,10 +1,10 @@
 [package]
 name = "craton-hsm-daemon"
-version = "0.5.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Craton HSM network daemon — gRPC over TLS for remote HSM access"
-license = "Apache-2.0"
-repository = "https://github.com/craton-co/craton-hsm-core"
 
 [[bin]]
 name = "craton-hsm-daemon"

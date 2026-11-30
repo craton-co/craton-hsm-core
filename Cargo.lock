@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-admin"
-version = "0.5.0"
+version = "0.11.3"
 dependencies = [
  "clap",
  "comfy-table",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-daemon"
-version = "0.5.0"
+version = "0.11.3"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "pkcs11-spy"
-version = "0.3.0"
+version = "0.11.3"
 dependencies = [
  "hex",
  "libc",
