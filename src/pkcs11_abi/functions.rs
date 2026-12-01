@@ -553,6 +553,43 @@ fn resolve_pqc_sign_mechanism(
         .ok_or(CKR_KEY_TYPE_INCONSISTENT)
 }
 
+/// PKCS#11 v3.2 §5.1.6: a key whose type or class does not fit the mechanism
+/// is refused with `CKR_KEY_TYPE_INCONSISTENT`, which ranks above
+/// `CKR_KEY_FUNCTION_NOT_PERMITTED`, so callers run this before the usage check.
+/// `private_side` is true for sign, sign-recover, decrypt, unwrap and derive.
+fn check_key_for_mechanism(
+    mechanism: CK_MECHANISM_TYPE,
+    obj: &StoredObject,
+    private_side: bool,
+) -> Result<(), CK_RV> {
+    let expected = match mechanism {
+        m if sign::is_pss_mechanism(m) => CKK_RSA,
+        CKM_RSA_PKCS | CKM_SHA256_RSA_PKCS | CKM_SHA384_RSA_PKCS | CKM_SHA512_RSA_PKCS
+        | CKM_RSA_PKCS_OAEP => CKK_RSA,
+        m if sign::is_ecdsa_mechanism(m) => CKK_EC,
+        CKM_ECDH1_DERIVE | CKM_ECDH1_COFACTOR_DERIVE => CKK_EC,
+        CKM_EDDSA => CKK_EC_EDWARDS,
+        m if pqc::is_ml_dsa_mechanism(m) => CKK_ML_DSA,
+        m if pqc::is_slh_dsa_mechanism(m) => CKK_SLH_DSA,
+        m if mechanisms::is_kem_mechanism(m) => CKK_ML_KEM,
+        CKM_AES_GCM | CKM_AES_CBC | CKM_AES_CBC_PAD | CKM_AES_CTR | CKM_AES_KEY_WRAP
+        | CKM_AES_KEY_WRAP_KWP => CKK_AES,
+        // Hybrid and any mechanism not listed here: unchanged behaviour.
+        _ => return Ok(()),
+    };
+    let expected_class = if expected == CKK_AES {
+        CKO_SECRET_KEY
+    } else if private_side {
+        CKO_PRIVATE_KEY
+    } else {
+        CKO_PUBLIC_KEY
+    };
+    if obj.key_type != Some(expected) || obj.class != expected_class {
+        return Err(CKR_KEY_TYPE_INCONSISTENT);
+    }
+    Ok(())
+}
+
 /// Copy a caller-owned `(pointer, length)` buffer out of a mechanism
 /// parameter struct.
 fn copy_param_buffer(ptr: CK_BYTE_PTR, len: CK_ULONG) -> Result<Vec<u8>, CK_RV> {
@@ -2117,6 +2154,9 @@ pub extern "C" fn C_EncryptInit(
             if obj_read.private && !sess.state.is_logged_in() {
                 return CKR_USER_NOT_LOGGED_IN;
             }
+            if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, false) {
+                return rv;
+            }
             if !obj_read.can_encrypt {
                 return CKR_KEY_FUNCTION_NOT_PERMITTED;
             }
@@ -2515,6 +2555,9 @@ pub extern "C" fn C_DecryptInit(
             if obj_read.private && !sess.state.is_logged_in() {
                 return CKR_USER_NOT_LOGGED_IN;
             }
+            if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, true) {
+                return rv;
+            }
             if !obj_read.can_decrypt {
                 return CKR_KEY_FUNCTION_NOT_PERMITTED;
             }
@@ -2828,6 +2871,9 @@ pub extern "C" fn C_SignInit(
         };
         {
             let obj_read = obj.read();
+            if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, true) {
+                return rv;
+            }
             if !obj_read.can_sign {
                 return CKR_KEY_FUNCTION_NOT_PERMITTED;
             }
@@ -3347,6 +3393,9 @@ pub extern "C" fn C_VerifyInit(
             // Private keys require login before use
             if obj_read.private && !sess.state.is_logged_in() {
                 return CKR_USER_NOT_LOGGED_IN;
+            }
+            if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, false) {
+                return rv;
             }
             if !obj_read.can_verify {
                 return CKR_KEY_FUNCTION_NOT_PERMITTED;
@@ -6282,6 +6331,9 @@ pub extern "C" fn C_SignRecoverInit(
         };
         {
             let obj_read = obj.read();
+            if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, true) {
+                return rv;
+            }
             let can_sign_recover = obj_read
                 .extra_attributes
                 .get(&CKA_SIGN_RECOVER)
@@ -6757,6 +6809,9 @@ pub extern "C" fn C_VerifyRecoverInit(
         };
         {
             let obj_read = obj.read();
+            if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, false) {
+                return rv;
+            }
             let can_verify_recover = obj_read
                 .extra_attributes
                 .get(&CKA_VERIFY_RECOVER)
@@ -7611,6 +7666,9 @@ pub extern "C" fn C_WrapKey(
             Err(e) => return err_to_rv(e),
         };
         let wk_obj = wk_obj.read();
+        if let Err(rv) = check_key_for_mechanism(mechanism, &wk_obj, false) {
+            return rv;
+        }
         // Private wrapping keys require login
         if wk_obj.private && !is_logged_in {
             return CKR_USER_NOT_LOGGED_IN;
@@ -7757,6 +7815,9 @@ pub extern "C" fn C_UnwrapKey(
             Err(e) => return err_to_rv(e),
         };
         let uk_obj = uk_obj.read();
+        if let Err(rv) = check_key_for_mechanism(mechanism, &uk_obj, true) {
+            return rv;
+        }
         // Private unwrapping keys require login
         if uk_obj.private && !is_logged_in {
             return CKR_USER_NOT_LOGGED_IN;
@@ -8488,4 +8549,52 @@ fn parse_template_inner(
         result.push((attr_type, value));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(class: CK_OBJECT_CLASS, key_type: CK_KEY_TYPE) -> StoredObject {
+        let mut obj = StoredObject::new(1, class);
+        obj.key_type = Some(key_type);
+        obj
+    }
+
+    #[test]
+    fn check_key_for_mechanism_refuses_wrong_type_or_class() {
+        let aes = key(CKO_SECRET_KEY, CKK_AES);
+        let ec_priv = key(CKO_PRIVATE_KEY, CKK_EC);
+        let ed_priv = key(CKO_PRIVATE_KEY, CKK_EC_EDWARDS);
+        let ec_pub = key(CKO_PUBLIC_KEY, CKK_EC);
+
+        assert_eq!(check_key_for_mechanism(CKM_AES_CBC, &aes, true), Ok(()));
+        assert_eq!(check_key_for_mechanism(CKM_ECDSA, &ec_priv, true), Ok(()));
+        assert_eq!(check_key_for_mechanism(CKM_ECDSA, &ec_pub, false), Ok(()));
+        assert_eq!(check_key_for_mechanism(CKM_EDDSA, &ed_priv, true), Ok(()));
+
+        let inconsistent = Err(CKR_KEY_TYPE_INCONSISTENT);
+        assert_eq!(check_key_for_mechanism(CKM_EDDSA, &aes, true), inconsistent);
+        assert_eq!(
+            check_key_for_mechanism(CKM_ML_DSA_44, &aes, true),
+            inconsistent
+        );
+        assert_eq!(
+            check_key_for_mechanism(CKM_EDDSA, &ec_priv, true),
+            inconsistent
+        );
+        assert_eq!(
+            check_key_for_mechanism(CKM_AES_CBC, &ec_priv, true),
+            inconsistent
+        );
+        assert_eq!(
+            check_key_for_mechanism(CKM_AES_KEY_WRAP, &ed_priv, false),
+            inconsistent
+        );
+        // Right type, wrong class: a public key cannot sign.
+        assert_eq!(
+            check_key_for_mechanism(CKM_ECDSA, &ec_pub, true),
+            inconsistent
+        );
+    }
 }
