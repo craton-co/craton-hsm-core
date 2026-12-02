@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-11-28
+
+### Fixed
+
+- **C_FindObjects by value**: A search template with `CKA_VALUE`,
+  `CKA_MODULUS` or `CKA_PUBLIC_EXPONENT` now matches the value
+  `C_GetAttributeValue` returns (e.g. a non-sensitive secret key, a data
+  object or an RSA public key). The `CKA_VALUE` of a sensitive or
+  non-extractable key is never matched, so a search cannot confirm it.
+- **Key type checks**: `C_EncryptInit`, `C_DecryptInit`, `C_SignInit`,
+  `C_VerifyInit`, `C_SignRecoverInit`, `C_VerifyRecoverInit`, `C_WrapKey`,
+  `C_UnwrapKey` and `C_DeriveKey` refuse a key whose type or class does not
+  fit the mechanism with `CKR_KEY_TYPE_INCONSISTENT`, before the usage
+  attribute check. Previously, for example, an AES key could sign as Ed25519 /
+  ML-DSA or serve as an ECDH scalar, and EC private keys could encrypt as AES.
+
+### Changed
+
+- **Unified crate versions**: `craton-hsm-daemon`, `craton-hsm-admin` and
+  `pkcs11-spy` share the workspace version and are published together.
+
 ## [0.11.3] - 2026-11-23
 
 ### Fixed

@@ -2,7 +2,7 @@
 members = ["tools/craton-hsm-admin", "tools/pkcs11-spy", "craton-hsm-daemon"]
 
 [workspace.package]
-version = "0.11.3"
+version = "0.11.4"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/craton-co/craton-hsm-core"
