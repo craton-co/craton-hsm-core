@@ -8094,6 +8094,9 @@ pub extern "C" fn C_DeriveKey(
             Err(e) => return err_to_rv(e),
         };
         let bk_obj = bk_obj.read();
+        if let Err(rv) = check_key_for_mechanism(mechanism, &bk_obj, true) {
+            return rv;
+        }
         if !bk_obj.can_derive {
             return CKR_KEY_FUNCTION_NOT_PERMITTED;
         }
@@ -8594,6 +8597,36 @@ mod tests {
         // Right type, wrong class: a public key cannot sign.
         assert_eq!(
             check_key_for_mechanism(CKM_ECDSA, &ec_pub, true),
+            inconsistent
+        );
+    }
+
+    #[test]
+    fn check_key_for_mechanism_derive_base_key() {
+        let ec_priv = key(CKO_PRIVATE_KEY, CKK_EC);
+        let kem_priv = key(CKO_PRIVATE_KEY, CKK_ML_KEM);
+        let inconsistent = Err(CKR_KEY_TYPE_INCONSISTENT);
+        for m in [CKM_ECDH1_DERIVE, CKM_ECDH1_COFACTOR_DERIVE] {
+            assert_eq!(check_key_for_mechanism(m, &ec_priv, true), Ok(()));
+            assert_eq!(
+                check_key_for_mechanism(m, &key(CKO_SECRET_KEY, CKK_AES), true),
+                inconsistent
+            );
+            assert_eq!(
+                check_key_for_mechanism(m, &key(CKO_PRIVATE_KEY, CKK_EC_EDWARDS), true),
+                inconsistent
+            );
+        }
+        assert_eq!(
+            check_key_for_mechanism(CKM_ML_KEM_768, &kem_priv, true),
+            Ok(())
+        );
+        assert_eq!(
+            check_key_for_mechanism(
+                CKM_ML_KEM_768,
+                &key(CKO_SECRET_KEY, CKK_GENERIC_SECRET),
+                true
+            ),
             inconsistent
         );
     }
