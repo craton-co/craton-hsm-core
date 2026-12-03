@@ -563,6 +563,7 @@ mod tests {
                 mechanism: 0,
                 hasher: None,
                 accumulated_input: zeroize::Zeroizing::new(vec![0xAA; 32]),
+                key_digested: false,
             });
         }
 

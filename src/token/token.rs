@@ -678,9 +678,8 @@ impl Token {
         // Persist the new initialization state (SO PIN hash + label) so the
         // freshly re-initialized token survives a restart.
         self.persist_token_state(&auth);
-
-        self.session_count.store(0, Ordering::SeqCst);
-        self.rw_session_count.store(0, Ordering::SeqCst);
+        // Session counts are left to the callers that close sessions, so the
+        // counts stay right for sessions that remain open.
 
         tracing::info!("token initialized (all auth state reset)");
         Ok(())

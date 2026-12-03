@@ -43,6 +43,12 @@ impl SessionState {
         )
     }
 
+    /// True only for a normal-user login: private objects belong to the user,
+    /// and an SO login must not open them.
+    pub fn is_user(&self) -> bool {
+        matches!(self, SessionState::RoUser | SessionState::RwUser)
+    }
+
     pub fn is_so(&self) -> bool {
         matches!(self, SessionState::RwSO)
     }
@@ -114,6 +120,9 @@ pub enum ActiveOperation {
         /// When C_GetOperationState is called, we serialize this data
         /// and can reconstruct the hasher by re-feeding it.
         accumulated_input: Zeroizing<Vec<u8>>,
+        /// Set by C_DigestKey: the buffer then holds key bytes, so the state
+        /// must never be exported by C_GetOperationState.
+        key_digested: bool,
     },
     /// Digital signature operation with data recovery (PKCS#11 C_SignRecover).
     SignRecover {
@@ -266,6 +275,9 @@ impl ActiveOperation {
                 buf.extend_from_slice(&0u32.to_le_bytes()); // no mechanism_param
                 write_field(&mut buf, data, OP_STATE_MAX_DATA_LEN)?;
             }
+            ActiveOperation::Digest {
+                key_digested: true, ..
+            } => return Err(HsmError::StateUnsaveable),
             ActiveOperation::Digest {
                 mechanism,
                 accumulated_input,
@@ -645,6 +657,7 @@ mod tests {
             mechanism: CKM_SHA256,
             hasher: None,
             accumulated_input: Zeroizing::new(b"hello world".to_vec()),
+            key_digested: false,
         }
     }
 
