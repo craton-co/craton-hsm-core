@@ -987,3 +987,30 @@ fn padded_label(prefix: &[u8]) -> [u8; 32] {
     label[..len].copy_from_slice(&prefix[..len]);
     label
 }
+
+/// A user logout must not reset the SO failure counter: otherwise anyone who
+/// knows the user PIN can guess the SO PIN forever (guess, user login, logout).
+#[test]
+fn test_user_logout_does_not_reset_failed_so_counter() {
+    let token = Token::new();
+    token
+        .init_token(b"sopin123", &padded_label(b"LogoutX1"))
+        .unwrap();
+    token.login(CKU_SO, b"sopin123").unwrap();
+    token.init_pin(b"userpin1").unwrap();
+    token.logout().unwrap();
+
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(1700));
+    for _ in 0..4 {
+        let _ = token.login(CKU_SO, b"wrongpin");
+        wait();
+    }
+    token.login(CKU_USER, b"userpin1").unwrap();
+    token.logout().unwrap();
+
+    let err = token.login(CKU_SO, b"wrongpin").unwrap_err();
+    assert!(
+        matches!(err, HsmError::PinLocked),
+        "5th SO failure must lock despite a user logout in between, got {err:?}"
+    );
+}

@@ -999,15 +999,9 @@ impl Token {
         }
         tracing::info!("logout from {:?}", auth.login);
         auth.login = LoginState::Public;
-        // A successful logout means the caller was authenticated, so the
-        // failed-attempt slate is cleared for both roles. Persisting via
-        // LockoutStore so the reset survives a restart and an attacker cannot
-        // use a crash to revert the counters to a pre-logout state.
-        auth.failed_user_logins = 0;
-        auth.failed_so_logins = 0;
-        auth.user_next_allowed = None;
-        auth.so_next_allowed = None;
-        self.persist_lockout(&auth);
+        // Failure counters are left alone: a successful login already cleared
+        // its own role's counter, and clearing the other role's here would let
+        // a user-PIN holder guess the SO PIN without ever locking it.
         Ok(())
     }
 
