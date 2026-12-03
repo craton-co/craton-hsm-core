@@ -133,6 +133,7 @@ jobs:
         run: >-
           cargo test
           --test always_authenticate_abi
+          --test audit_regressions_abi
           --test attribute_management
           --test attribute_validation
           --test digest_abi
