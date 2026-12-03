@@ -910,6 +910,7 @@ fn test_logout_zeroizes_active_operation_on_open_session() {
             mechanism: CKM_SHA256,
             hasher: None,
             accumulated_input: zeroize::Zeroizing::new(vec![0xAA; 64]),
+            key_digested: false,
         });
         s.find_context = Some(craton_hsm::session::session::FindContext {
             results: vec![1, 2, 3],

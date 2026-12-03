@@ -969,7 +969,12 @@ pub extern "C" fn C_InitToken(
         let mut label = [b' '; 32];
         label.copy_from_slice(label_bytes);
 
-        // Close all sessions for this slot first
+        // Check the SO PIN before touching anything: a rejected call must not
+        // close sessions or destroy objects.
+        if let Err(e) = token.init_token(pin, &label) {
+            return err_to_rv(e);
+        }
+
         hsm.session_manager.close_all_sessions(slot_id, &token);
 
         // Per PKCS#11 spec: C_InitToken destroys all objects on the token
@@ -984,11 +989,7 @@ pub extern "C" fn C_InitToken(
         // invalidates the (slot_id, handle) keys, so a later handle-reuse
         // must not be served from a stale cache.
         crate::crypto::sign::clear_for_slot(slot_id as u64);
-
-        match token.init_token(pin, &label) {
-            Ok(()) => CKR_OK,
-            Err(e) => err_to_rv(e),
-        }
+        CKR_OK
     })
     .unwrap_or(CKR_GENERAL_ERROR)
 }
@@ -1627,6 +1628,9 @@ pub extern "C" fn C_CreateObject(
             Ok(t) => t,
             Err(rv) => return rv,
         };
+        if let Err(rv) = check_trusted_attr(&template, &sess_read.state) {
+            return rv;
+        }
 
         // EC keys must name a supported curve (A1-25): an unusable key is
         // refused at creation instead of failing at first use.
@@ -1712,6 +1716,9 @@ pub extern "C" fn C_DestroyObject(session: CK_SESSION_HANDLE, object: CK_OBJECT_
             Err(e) => return err_to_rv(e),
         };
         let obj_read = obj.read();
+        if obj_read.private && !sess.read().state.is_user() {
+            return CKR_USER_NOT_LOGGED_IN;
+        }
         if !obj_read.destroyable {
             return CKR_ATTRIBUTE_READ_ONLY;
         }
@@ -1772,7 +1779,7 @@ pub extern "C" fn C_GetObjectSize(
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
-        if obj_ref.read().private && !sess.read().state.is_logged_in() {
+        if obj_ref.read().private && !sess.read().state.is_user() {
             return CKR_USER_NOT_LOGGED_IN;
         }
 
@@ -1824,7 +1831,7 @@ pub extern "C" fn C_GetAttributeValue(
         let obj = obj.read();
 
         // PKCS#11 §4.4: Private objects must not be accessible without login.
-        let is_logged_in = sess.read().state.is_logged_in();
+        let is_logged_in = sess.read().state.is_user();
         if obj.private && !is_logged_in {
             return CKR_USER_NOT_LOGGED_IN;
         }
@@ -1906,7 +1913,7 @@ pub extern "C" fn C_SetAttributeValue(
         let mut obj = obj.write();
 
         // PKCS#11 §4.4: Private objects must not be accessible without login.
-        if obj.private && !sess.read().state.is_logged_in() {
+        if obj.private && !sess.read().state.is_user() {
             return CKR_USER_NOT_LOGGED_IN;
         }
 
@@ -1994,7 +2001,7 @@ pub extern "C" fn C_FindObjectsInit(
             }
         };
 
-        let is_logged_in = sess.state.is_logged_in();
+        let is_logged_in = sess.state.is_user();
         let results = hsm.object_store.find_objects(&template, is_logged_in);
 
         sess.find_context = Some(FindContext {
@@ -2151,7 +2158,7 @@ pub extern "C" fn C_EncryptInit(
         {
             let obj_read = obj.read();
             // Private keys require login before use
-            if obj_read.private && !sess.state.is_logged_in() {
+            if obj_read.private && !sess.state.is_user() {
                 return CKR_USER_NOT_LOGGED_IN;
             }
             if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, false) {
@@ -2552,7 +2559,7 @@ pub extern "C" fn C_DecryptInit(
         {
             let obj_read = obj.read();
             // Private keys require login before use
-            if obj_read.private && !sess.state.is_logged_in() {
+            if obj_read.private && !sess.state.is_user() {
                 return CKR_USER_NOT_LOGGED_IN;
             }
             if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, true) {
@@ -2822,7 +2829,7 @@ pub extern "C" fn C_SignInit(
         };
         let mut sess = sess.write();
 
-        if !sess.state.is_logged_in() {
+        if !sess.state.is_user() {
             return CKR_USER_NOT_LOGGED_IN;
         }
         if sess.active_sign_verify.is_some()
@@ -3391,7 +3398,7 @@ pub extern "C" fn C_VerifyInit(
         {
             let obj_read = obj.read();
             // Private keys require login before use
-            if obj_read.private && !sess.state.is_logged_in() {
+            if obj_read.private && !sess.state.is_user() {
                 return CKR_USER_NOT_LOGGED_IN;
             }
             if let Err(rv) = check_key_for_mechanism(mechanism, &obj_read, false) {
@@ -3589,6 +3596,9 @@ pub extern "C" fn C_GenerateKey(
                 Err(rv) => return rv,
             }
         };
+        if let Err(rv) = check_trusted_attr(&template, &sess.read().state) {
+            return rv;
+        }
 
         // Get value_len from template (default 32 for AES-256)
         let key_len = template
@@ -3810,6 +3820,9 @@ pub extern "C" fn C_GenerateKeyPair(
                 Err(rv) => return rv,
             }
         };
+        if let Err(rv) = check_trusted_attr(&pub_template, &sess.read().state) {
+            return rv;
+        }
         let priv_template = if p_private_key_template.is_null() {
             vec![]
         } else {
@@ -3818,6 +3831,9 @@ pub extern "C" fn C_GenerateKeyPair(
                 Err(rv) => return rv,
             }
         };
+        if let Err(rv) = check_trusted_attr(&priv_template, &sess.read().state) {
+            return rv;
+        }
 
         let mechanism =
             match resolve_pqc_keypair_gen_mechanism(mechanism, &pub_template, &priv_template) {
@@ -4698,6 +4714,22 @@ pub extern "C" fn C_SetOperationState(
             Err(e) => return err_to_rv(e),
         };
         let slot_id = sess.read().slot_id;
+        let is_user = sess.read().state.is_user();
+        // A restored sign/verify keeps the key it started with, and a private
+        // key still needs a user login.
+        let restored_key = |saved: CK_OBJECT_HANDLE| -> Result<CK_OBJECT_HANDLE, CK_RV> {
+            if hAuthenticationKey != 0 && hAuthenticationKey != saved {
+                return Err(CKR_KEY_CHANGED);
+            }
+            let obj = hsm
+                .object_store
+                .get_object(saved)
+                .map_err(|_| CKR_KEY_HANDLE_INVALID)?;
+            if obj.read().private && !is_user {
+                return Err(CKR_USER_NOT_LOGGED_IN);
+            }
+            Ok(saved)
+        };
 
         let blob = unsafe { slice::from_raw_parts(pOperationState, ulOperationStateLen as usize) };
 
@@ -4725,19 +4757,15 @@ pub extern "C" fn C_SetOperationState(
                     mechanism,
                     hasher: Some(hasher),
                     accumulated_input: data,
+                    key_digested: false,
                 }
             }
             // Sign: reconstruct hasher (if hash-then-sign mechanism) and restore
             OP_TYPE_SIGN => {
-                let resolved_key = if hAuthenticationKey != 0 {
-                    hAuthenticationKey
-                } else {
-                    key_handle
+                let resolved_key = match restored_key(key_handle) {
+                    Ok(h) => h,
+                    Err(rv) => return rv,
                 };
-                // Validate the key handle exists
-                if hsm.object_store.get_object(resolved_key).is_err() {
-                    return CKR_KEY_HANDLE_INVALID;
-                }
                 // Try to create a hasher for hash-then-sign mechanisms
                 let hasher = hsm
                     .crypto_backend
@@ -4759,14 +4787,10 @@ pub extern "C" fn C_SetOperationState(
             }
             // Verify: same as sign but uses hAuthenticationKey
             OP_TYPE_VERIFY => {
-                let resolved_key = if hAuthenticationKey != 0 {
-                    hAuthenticationKey
-                } else {
-                    key_handle
+                let resolved_key = match restored_key(key_handle) {
+                    Ok(h) => h,
+                    Err(rv) => return rv,
                 };
-                if hsm.object_store.get_object(resolved_key).is_err() {
-                    return CKR_KEY_HANDLE_INVALID;
-                }
                 let hasher = hsm
                     .crypto_backend
                     .create_hasher(mechanism)
@@ -4845,7 +4869,7 @@ pub extern "C" fn C_CopyObject(
         let src_obj = src_arc.read();
 
         // Private objects require login
-        if src_obj.private && !sess.state.is_logged_in() {
+        if src_obj.private && !sess.state.is_user() {
             return CKR_USER_NOT_LOGGED_IN;
         }
 
@@ -4964,10 +4988,15 @@ pub extern "C" fn C_CopyObject(
                         };
                     }
                     CKA_MODIFIABLE => {
-                        new_obj.modifiable = match parse_ck_bbool(value) {
+                        let v = match parse_ck_bbool(value) {
                             Ok(v) => v,
                             Err(rv) => return rv,
                         };
+                        // A read-only object must not yield a modifiable copy.
+                        if v && !new_obj.modifiable {
+                            return CKR_ATTRIBUTE_READ_ONLY;
+                        }
+                        new_obj.modifiable = v;
                     }
                     CKA_DESTROYABLE => {
                         new_obj.destroyable = match parse_ck_bbool(value) {
@@ -5029,7 +5058,12 @@ pub extern "C" fn C_CopyObject(
                     | CKA_PARAMETER_SET
                     | CKA_LOCAL
                     | CKA_ALWAYS_SENSITIVE
-                    | CKA_NEVER_EXTRACTABLE => {
+                    | CKA_NEVER_EXTRACTABLE
+                    // A copy must not shed the trust and re-auth rules of
+                    // its source (PKCS#11 §4.4).
+                    | CKA_TRUSTED
+                    | CKA_WRAP_WITH_TRUSTED
+                    | CKA_ALWAYS_AUTHENTICATE => {
                         return CKR_ATTRIBUTE_READ_ONLY;
                     }
                     // Store other attributes as extra
@@ -5668,6 +5702,7 @@ pub extern "C" fn C_DigestInit(session: CK_SESSION_HANDLE, p_mechanism: CK_MECHA
             mechanism,
             hasher: Some(hasher),
             accumulated_input: Zeroizing::new(Vec::new()),
+            key_digested: false,
         };
         if sess.active_operation.is_none() {
             sess.active_operation = Some(op);
@@ -5852,6 +5887,9 @@ pub extern "C" fn C_DigestKey(session: CK_SESSION_HANDLE, key: CK_OBJECT_HANDLE)
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
         let key_obj = key_arc.read();
+        if key_obj.private && !sess.read().state.is_user() {
+            return CKR_USER_NOT_LOGGED_IN;
+        }
 
         // Only secret keys can be digested
         if key_obj.class != CKO_SECRET_KEY {
@@ -5883,6 +5921,7 @@ pub extern "C" fn C_DigestKey(session: CK_SESSION_HANDLE, key: CK_OBJECT_HANDLE)
             Some(ActiveOperation::Digest {
                 hasher,
                 accumulated_input,
+                key_digested,
                 ..
             }) => {
                 if let Some(h) = hasher.as_mut() {
@@ -5891,6 +5930,7 @@ pub extern "C" fn C_DigestKey(session: CK_SESSION_HANDLE, key: CK_OBJECT_HANDLE)
                 // Track digested key bytes so C_GetOperationState /
                 // C_SetOperationState can reconstruct the hasher state.
                 accumulated_input.extend_from_slice(&key_bytes);
+                *key_digested = true;
                 CKR_OK
             }
             _ => CKR_OPERATION_NOT_INITIALIZED,
@@ -5958,6 +5998,7 @@ pub extern "C" fn C_DigestFinal(
                 mechanism,
                 hasher,
                 accumulated_input,
+                ..
             }) => (*mechanism, hasher.take(), accumulated_input.clone()),
             _ => return CKR_OPERATION_NOT_INITIALIZED,
         };
@@ -6297,7 +6338,7 @@ pub extern "C" fn C_SignRecoverInit(
         };
         let mut sess = sess.write();
 
-        if !sess.state.is_logged_in() {
+        if !sess.state.is_user() {
             return CKR_USER_NOT_LOGGED_IN;
         }
         if sess.active_sign_verify.is_some()
@@ -7647,7 +7688,7 @@ pub extern "C" fn C_WrapKey(
             Err(e) => return err_to_rv(e),
         };
         // Capture login state once under lock to avoid TOCTOU races
-        let is_logged_in = sess.read().state.is_logged_in();
+        let is_logged_in = sess.read().state.is_user();
 
         let mechanism = unsafe { (*p_mechanism).mechanism };
         if !mechanisms::is_wrap_mechanism(mechanism) {
@@ -7701,6 +7742,9 @@ pub extern "C" fn C_WrapKey(
             Err(e) => return err_to_rv(e),
         };
         let key_obj = key_obj.read();
+        if key_obj.private && !is_logged_in {
+            return CKR_USER_NOT_LOGGED_IN;
+        }
         if !key_obj.extractable {
             return err_to_rv(HsmError::KeyFunctionNotPermitted);
         }
@@ -7795,7 +7839,7 @@ pub extern "C" fn C_UnwrapKey(
             return CKR_SESSION_READ_ONLY;
         }
         // Capture login state once under lock to avoid TOCTOU races
-        let is_logged_in = sess_read.state.is_logged_in();
+        let is_logged_in = sess_read.state.is_user();
         drop(sess_read);
 
         let mechanism = unsafe { (*p_mechanism).mechanism };
@@ -7866,6 +7910,9 @@ pub extern "C" fn C_UnwrapKey(
                 Err(rv) => return rv,
             }
         };
+        if let Err(rv) = check_trusted_attr(&template, &sess.read().state) {
+            return rv;
+        }
 
         // PKCS#11 v3.0 §4.10 / §5.18: if the unwrapping key has a CKA_UNWRAP_TEMPLATE,
         // check for conflicts with the caller's template (CKR_TEMPLATE_INCONSISTENT)
@@ -8094,6 +8141,9 @@ pub extern "C" fn C_DeriveKey(
             Err(e) => return err_to_rv(e),
         };
         let bk_obj = bk_obj.read();
+        if bk_obj.private && !sess.read().state.is_user() {
+            return CKR_USER_NOT_LOGGED_IN;
+        }
         if let Err(rv) = check_key_for_mechanism(mechanism, &bk_obj, true) {
             return rv;
         }
@@ -8145,6 +8195,9 @@ pub extern "C" fn C_DeriveKey(
                 Err(rv) => return rv,
             }
         };
+        if let Err(rv) = check_trusted_attr(&template, &sess.read().state) {
+            return rv;
+        }
 
         // Key type (AES unless the template asks for CKK_GENERIC_SECRET),
         // requested length and protection of the derived key.
@@ -8486,6 +8539,21 @@ fn decode_nested_template(bytes: &[u8]) -> Option<Vec<(CK_ATTRIBUTE_TYPE, Vec<u8
 ///
 /// SAFETY: Caller must ensure p_template points to `count` valid CK_ATTRIBUTE structs.
 /// Each attribute's p_value must point to value_len valid bytes (or be null).
+/// PKCS#11 §4.4: only the SO may mark a key CKA_TRUSTED. A user-made trusted
+/// key would unlock CKA_WRAP_WITH_TRUSTED keys for export.
+fn check_trusted_attr(
+    template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
+    state: &crate::session::session::SessionState,
+) -> Result<(), CK_RV> {
+    let wants_trusted = template
+        .iter()
+        .any(|(t, v)| *t == CKA_TRUSTED && v.first().is_some_and(|b| *b != 0));
+    if wants_trusted && !state.is_so() {
+        return Err(CKR_ATTRIBUTE_READ_ONLY);
+    }
+    Ok(())
+}
+
 fn parse_template(
     p_template: CK_ATTRIBUTE_PTR,
     count: CK_ULONG,
