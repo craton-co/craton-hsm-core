@@ -1963,6 +1963,9 @@ pub extern "C" fn C_SetAttributeValue(
                 }
             }
         }
+        drop(obj);
+        // Save the change, or the next login reloads the old record.
+        hsm.object_store.persist(object);
 
         CKR_OK
     })

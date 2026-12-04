@@ -452,3 +452,49 @@ fn test_multiple_objects_persist() {
         assert_eq!(loaded, 5, "All 5 token objects should persist");
     }
 }
+
+/// An attribute change saved with `persist` must survive a restart, and a
+/// later login (`load_from_store`) must not put the old record back.
+#[test]
+fn test_attribute_change_survives_reload_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = make_db_path(dir.path());
+    let (enc_key, _) = derive_key_from_pin(b"test-pin", None, Some(1));
+    let template = vec![
+        (CKA_CLASS, CKO_SECRET_KEY.to_ne_bytes().to_vec()),
+        (CKA_TOKEN, vec![1u8]),
+        (CKA_VALUE, vec![0xAB; 32]),
+        (CKA_SENSITIVE, vec![0u8]),
+        (CKA_EXTRACTABLE, vec![1u8]),
+    ];
+
+    let handle = {
+        let store = EncryptedStore::new(Some(&db_path)).unwrap();
+        let obj_store = ObjectStore::with_persistence(store);
+        obj_store.set_persist_key(*enc_key);
+        let h = obj_store.create_object(&template).unwrap();
+        {
+            let obj = obj_store.get_object(h).unwrap();
+            let mut obj = obj.write();
+            obj.sensitive = true;
+            obj.extractable = false;
+        }
+        obj_store.persist(h);
+        // A second login reloads the store: it must not revert the change.
+        obj_store.load_from_store().unwrap();
+        let obj = obj_store.get_object(h).unwrap();
+        assert!(obj.read().sensitive, "reload reverted CKA_SENSITIVE");
+        h
+    };
+
+    let store = EncryptedStore::new(Some(&db_path)).unwrap();
+    let obj_store = ObjectStore::with_persistence(store);
+    obj_store.set_persist_key(*enc_key);
+    obj_store.load_from_store().unwrap();
+    let obj = obj_store.get_object(handle).unwrap();
+    let obj = obj.read();
+    assert!(
+        obj.sensitive && !obj.extractable,
+        "attribute change was not saved"
+    );
+}
