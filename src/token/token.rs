@@ -639,7 +639,12 @@ impl Token {
             Self::check_rate_limit(&auth.init_token_next_allowed)?;
 
             let hash_guard = self.so_pin_hash.read();
-            if let Some(stored) = hash_guard.as_ref() {
+            // Initialized without an SO hash means the state file was
+            // unreadable: refuse rather than let anyone claim the token.
+            let Some(stored) = hash_guard.as_ref() else {
+                return Err(HsmError::PinLocked);
+            };
+            {
                 if !self.verify_pin(stored, so_pin) {
                     auth.failed_init_token_logins += 1;
                     let failures = auth.failed_init_token_logins;

@@ -258,3 +258,19 @@ fn separate_slots_have_independent_state() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A token state file that exists but cannot be parsed must not make the
+/// token look blank: anyone could then C_InitToken with their own SO PIN.
+#[test]
+fn unreadable_state_file_does_not_allow_takeover() {
+    let (config, dir) = config_in_tempdir("unreadable");
+    std::fs::write(dir.join("token_state_0.json"), b"{ not json").unwrap();
+    let token = Token::new_with_config_for_slot(Some(&config), 0);
+    assert!(
+        token
+            .init_token(b"attacker1", &padded_label(b"Taken"))
+            .is_err(),
+        "a token with an unreadable state file was re-initialized"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
