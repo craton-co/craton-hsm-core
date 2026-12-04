@@ -180,6 +180,11 @@ impl ObjectStore {
                         }
 
                         let handle = obj.handle;
+                        // An object already in memory is newer than its
+                        // stored copy: a reload must not revert it.
+                        if self.objects.contains_key(&handle) {
+                            continue;
+                        }
                         // Record the store_key mapping for this handle
                         self.handle_to_store_key.lock().insert(handle, store_key);
                         // Ensure handle allocator is past this handle
@@ -195,6 +200,14 @@ impl ObjectStore {
         }
 
         Ok(loaded)
+    }
+
+    /// Save a changed token object (e.g. after C_SetAttributeValue).
+    pub fn persist(&self, handle: CK_OBJECT_HANDLE) {
+        if let Some(obj) = self.objects.get(&handle) {
+            let snapshot = obj.read().clone();
+            self.persist_object(&snapshot);
+        }
     }
 
     /// Persist a token object to the encrypted store (if enabled).
