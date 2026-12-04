@@ -596,3 +596,14 @@ fn test_ecdh_derives_different_from_raw_keygen() {
     // separation per SP 800-56C §4.1. This means ecdh(sk1, pk2) ≠ ecdh(sk2, pk1)
     // by design — each party derives a direction-specific key.
 }
+
+/// The ECDSA half of a hybrid ML-DSA key is attached as CKA_EC_POINT in the
+/// private key's extra attributes. Reading CKA_EC_POINT must not return it.
+#[test]
+fn test_hybrid_ecdsa_scalar_not_readable() {
+    let mut obj = StoredObject::new(1, CKO_PRIVATE_KEY);
+    obj.key_type = Some(CKK_ML_DSA);
+    obj.extra_attributes.insert(CKA_EC_POINT, vec![0x42; 32]);
+    let value = read_attribute(&obj, CKA_EC_POINT, true).ok().flatten();
+    assert_ne!(value, Some(vec![0x42; 32]), "hybrid ECDSA scalar leaked");
+}
