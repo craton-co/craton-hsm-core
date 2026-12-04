@@ -86,6 +86,23 @@ pub struct RestoredTokenState {
     pub object_master_key_wrapped: Option<Vec<u8>>,
 }
 
+impl RestoredTokenState {
+    /// A state file exists but cannot be used. Fail closed: the token counts as
+    /// initialized with no PIN hashes, so nobody can log in or re-initialize
+    /// it until the file is repaired.
+    fn unreadable() -> Self {
+        Self {
+            initialized: true,
+            user_pin_initialized: false,
+            label: None,
+            so_pin_hash: None,
+            user_pin_hash: None,
+            object_key_salt: None,
+            object_master_key_wrapped: None,
+        }
+    }
+}
+
 /// File-backed persistence for a single token's initialization state.
 ///
 /// One file per slot (`token_state_<slot>.json`) so multi-slot deployments do
@@ -105,8 +122,8 @@ impl TokenStateStore {
 
     /// Load and decode persisted token state.
     ///
-    /// Returns `None` when the file is absent (fresh token) or cannot be
-    /// parsed/read (corruption — logged, treated as fresh). A token is only
+    /// Returns `None` when the file is absent (fresh token). A file that
+    /// cannot be read or parsed yields a locked state (see `unreadable`). A token is only
     /// reported as `initialized` when an SO PIN hash is actually present;
     /// an `initialized=true` record missing its SO hash is inconsistent and
     /// is downgraded to uninitialized.
@@ -118,22 +135,16 @@ impl TokenStateStore {
                 return None;
             }
             Err(e) => {
-                tracing::error!(
-                    "cannot read token state file ({}) — treating token as uninitialized",
-                    e
-                );
-                return None;
+                tracing::error!("cannot read token state file ({}) — token locked", e);
+                return Some(RestoredTokenState::unreadable());
             }
         };
 
         let data: TokenStateData = match serde_json::from_str(&content) {
             Ok(d) => d,
             Err(e) => {
-                tracing::error!(
-                    "token state file is corrupted ({}) — treating token as uninitialized",
-                    e
-                );
-                return None;
+                tracing::error!("token state file is corrupted ({}) — token locked", e);
+                return Some(RestoredTokenState::unreadable());
             }
         };
 
@@ -360,11 +371,12 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_loads_as_none() {
+    fn corrupt_file_loads_as_locked() {
         let dir = tmpdir("corrupt");
         let store = TokenStateStore::new(&dir, 0);
         std::fs::write(dir.join("token_state_0.json"), b"{not valid json").unwrap();
-        assert!(store.load().is_none());
+        let restored = store.load().expect("corrupt file must not look fresh");
+        assert!(restored.initialized && restored.so_pin_hash.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
