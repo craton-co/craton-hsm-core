@@ -1095,3 +1095,72 @@ fn test_hsm_core_restart_preserves_audit_chain_and_key() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+/// Write three keyed audit records to `dir/audit.log` and return the key.
+fn write_three_records(dir: &std::path::Path) -> zeroize::Zeroizing<[u8; 32]> {
+    let key = zeroize::Zeroizing::new([0x7Au8; 32]);
+    let log = AuditLog::new_with_path_and_key(dir.join("audit.log"), key.clone()).unwrap();
+    for i in 0..3 {
+        log.record_sync(i, AuditOperation::Initialize, AuditResult::Success, None)
+            .unwrap();
+    }
+    key
+}
+
+/// After a rotation the live file starts mid-chain. A restart must accept it,
+/// or every later audit write is refused.
+#[test]
+fn test_audit_recovery_accepts_rotated_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = write_three_records(dir.path());
+    let path = dir.path().join("audit.log");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    std::fs::write(dir.path().join("audit.log.1"), format!("{first}\n")).unwrap();
+    std::fs::write(&path, rest).unwrap();
+
+    let log = AuditLog::new_with_path_and_key(path, key).unwrap();
+    assert!(
+        !log.is_tamper_detected(),
+        "rotation was reported as tampering"
+    );
+}
+
+/// A crash mid-write leaves a partial last line. That is a torn write, not
+/// tampering, and must not stop auditing.
+#[test]
+fn test_audit_recovery_accepts_torn_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = write_three_records(dir.path());
+    let path = dir.path().join("audit.log");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("{\"format_version\":2,\"timest");
+    std::fs::write(&path, text).unwrap();
+
+    let log = AuditLog::new_with_path_and_key(path, key).unwrap();
+    assert!(
+        !log.is_tamper_detected(),
+        "torn last line was reported as tampering"
+    );
+}
+
+/// A rotated continuation must link to its predecessor: a forged head is
+/// still tampering.
+#[test]
+fn test_audit_recovery_rejects_head_not_linked_to_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = write_three_records(dir.path());
+    let path = dir.path().join("audit.log");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    // Predecessor holds record 1 only; the live file starts at record 3, so
+    // record 2 is missing between them.
+    std::fs::write(dir.path().join("audit.log.1"), format!("{}\n", lines[0])).unwrap();
+    std::fs::write(&path, format!("{}\n", lines[2])).unwrap();
+
+    let log = AuditLog::new_with_path_and_key(path, key).unwrap();
+    assert!(
+        log.is_tamper_detected(),
+        "a gap after rotation went unnoticed"
+    );
+}

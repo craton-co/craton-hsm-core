@@ -1181,6 +1181,21 @@ impl AuditLog {
     /// Read the existing NDJSON audit log file, recompute the SHA-256 / HMAC-SHA-256
     /// hash chain, and **verify each link** to detect tampering.
     fn recover_chain_from_file(path: &Path, audit_chain_key: &[u8; 32]) -> ChainRecoveryResult {
+        Self::verify_chain_file(path, audit_chain_key, true)
+    }
+
+    /// Verify one log file. With `check_head`, a file that starts mid-chain
+    /// (the live file after a rotation) must link to the last hash of its
+    /// rotated predecessor `<path>.1`. Without it
+    /// (verifying the predecessor itself) any head is taken as the seed.
+    ///
+    /// A malformed *last* line is a write torn by a crash: it is cut off and
+    /// recovery continues. A malformed line anywhere else is tampering.
+    fn verify_chain_file(
+        path: &Path,
+        audit_chain_key: &[u8; 32],
+        check_head: bool,
+    ) -> ChainRecoveryResult {
         let file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) => {
@@ -1199,8 +1214,12 @@ impl AuditLog {
         let mut running_hash = [0u8; 32];
         let mut scratch = Vec::with_capacity(64);
         let mut has_records = false;
+        let keyed = *audit_chain_key != [0u8; 32];
+        // Byte length of the verified prefix (our writer ends lines with '\n').
+        let mut good_len: u64 = 0;
 
-        for (line_num, line_result) in reader.lines().enumerate() {
+        let mut lines = reader.lines().enumerate();
+        while let Some((line_num, line_result)) = lines.next() {
             let line = match line_result {
                 Ok(l) => l,
                 Err(e) => {
@@ -1214,25 +1233,72 @@ impl AuditLog {
 
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                good_len += line.len() as u64 + 1;
                 continue;
             }
 
             let event: AuditEvent = match serde_json::from_str(trimmed) {
                 Ok(ev) => ev,
                 Err(e) => {
-                    return ChainRecoveryResult::Broken(format!(
-                        "failed to deserialize line {}: {}",
+                    let is_last =
+                        lines.all(|(_, l)| l.map(|l| l.trim().is_empty()).unwrap_or(false));
+                    if !is_last {
+                        return ChainRecoveryResult::Broken(format!(
+                            "failed to deserialize line {}: {}",
+                            line_num + 1,
+                            e,
+                        ));
+                    }
+                    if let Err(e) = truncate_torn_tail(path, good_len) {
+                        return ChainRecoveryResult::Broken(format!(
+                            "could not cut torn last line {}: {}",
+                            line_num + 1,
+                            e,
+                        ));
+                    }
+                    tracing::warn!(
+                        "Audit chain recovery: cut torn last line {} of {}",
                         line_num + 1,
-                        e,
-                    ));
+                        path.display(),
+                    );
+                    break;
                 }
             };
 
+            // Keyed logs are all v2+: a v0/v1 record would be verified without
+            // the key, so an attacker could rewrite the log as v1.
+            if keyed && event.format_version < 2 {
+                return ChainRecoveryResult::Broken(format!(
+                    "legacy unkeyed record at line {} in a keyed audit log",
+                    line_num + 1,
+                ));
+            }
+
             if !has_records {
-                running_hash = if event.format_version >= 2 {
+                let fresh = if event.format_version >= 2 {
                     initial_chain_hash(audit_chain_key)
                 } else {
                     [0u8; 32]
+                };
+                running_hash = if event.previous_hash == fresh || !check_head {
+                    event.previous_hash
+                } else {
+                    match Self::verify_chain_file(&rotated_path(path, 1), audit_chain_key, false) {
+                        ChainRecoveryResult::Verified(h) => h,
+                        // Rotation always leaves `.1`: without it the head
+                        // cannot be tied to the key, so this is a gap.
+                        ChainRecoveryResult::NoFile => {
+                            return ChainRecoveryResult::Broken(format!(
+                                "TAMPER DETECTED at line {}: chain head does not match                                  the key and no rotated predecessor exists",
+                                line_num + 1,
+                            ));
+                        }
+                        ChainRecoveryResult::Broken(reason) => {
+                            return ChainRecoveryResult::Broken(format!(
+                                "rotated predecessor: {reason}"
+                            ));
+                        }
+                    }
                 };
                 has_records = true;
             }
@@ -1258,6 +1324,7 @@ impl AuditLog {
                     ));
                 }
             }
+            good_len += line.len() as u64 + 1;
         }
 
         if !has_records {
@@ -1721,6 +1788,14 @@ impl Drop for AuditLog {
 }
 
 /// Build a rotated file path: `path.1`, `path.2`, etc.
+/// Cut a log file back to `len` bytes, dropping a torn last line.
+fn truncate_torn_tail(path: &Path, len: u64) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(len)
+}
+
 fn rotated_path(base: &Path, generation: u32) -> PathBuf {
     let mut name = base.as_os_str().to_os_string();
     name.push(format!(".{}", generation));
@@ -2110,5 +2185,30 @@ mod codec_tests {
             reused, fresh,
             "a reused scratch buffer must produce the same hash as a fresh one",
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    /// A keyed log rewritten as v1 records (plain SHA-256 links, no key) must
+    /// not verify: otherwise anyone with write access can forge the log.
+    #[test]
+    fn keyed_log_rejects_v1_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let ev = AuditEvent {
+            format_version: 1,
+            timestamp: 1,
+            session_handle: 1,
+            operation: AuditOperation::Initialize,
+            key_id: None,
+            result: AuditResult::Success,
+            previous_hash: [0u8; 32],
+        };
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&ev).unwrap())).unwrap();
+        let result = AuditLog::recover_chain_from_file(&path, &[0x42u8; 32]);
+        assert!(matches!(result, ChainRecoveryResult::Broken(_)));
     }
 }
