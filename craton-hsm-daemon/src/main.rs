@@ -24,6 +24,25 @@ pub mod proto {
 
 use proto::hsm_service_server::HsmServiceServer;
 
+/// Longest a client may take to finish the TLS handshake.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Periodically close sessions idle for `idle` or longer. `idle` of zero
+/// disables the sweep.
+fn spawn_idle_session_sweep(service: Arc<server::HsmServiceImpl>, idle: Duration) {
+    if idle.is_zero() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(idle.min(Duration::from_secs(60)));
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            let _ = tokio::task::spawn_blocking(move || service.close_idle_sessions(idle)).await;
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the default rustls CryptoProvider before any TLS operations.
@@ -109,19 +128,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize HsmCore with the very backend the KATs just validated.
     let hsm = Arc::new(HsmCore::new_with_backend(&hsm_config, backend));
 
-    let service = server::HsmServiceImpl::new(
+    let service = Arc::new(server::HsmServiceImpl::new(
         hsm,
         full_config.daemon.max_random_length,
         full_config.daemon.max_digest_length,
         full_config.daemon.max_login_attempts,
         full_config.daemon.login_cooldown_secs,
+    ));
+    spawn_idle_session_sweep(
+        service.clone(),
+        Duration::from_secs(full_config.daemon.session_idle_timeout_secs),
     );
     let addr = full_config.daemon.bind.parse()?;
 
     tracing::info!("Craton HSM daemon listening on {}", addr);
 
     // gRPC message size limits (#12) — 4 MiB inbound, 16 MiB outbound
-    let svc = HsmServiceServer::new(service)
+    let svc = HsmServiceServer::from_arc(service)
         .max_decoding_message_size(4 * 1024 * 1024)
         .max_encoding_message_size(16 * 1024 * 1024);
 
@@ -204,7 +227,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(addr).await?;
         let accept_swap = config_swap.clone();
 
-        let incoming = async_stream::stream! {
+        // Each handshake runs in its own task with a deadline: a peer that
+        // connects and sends nothing must not stall the accept loop.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((tcp, remote_addr)) => {
@@ -212,23 +238,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // take effect for new handshakes without disturbing
                         // already-established sessions.
                         let acceptor = TlsAcceptor::from(accept_swap.load_full());
-                        match acceptor.accept(tcp).await {
-                            Ok(tls_stream) => yield Ok(tls_stream),
-                            Err(e) => {
-                                tracing::debug!(
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+                                .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let _ = tx.send(Ok(tls_stream)).await;
+                                }
+                                Ok(Err(e)) => tracing::debug!(
                                     remote_addr = %remote_addr,
                                     error = %e,
                                     "TLS handshake failed"
-                                );
-                                continue;
+                                ),
+                                Err(_) => tracing::debug!(
+                                    remote_addr = %remote_addr,
+                                    "TLS handshake timed out"
+                                ),
                             }
-                        }
+                        });
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "TCP accept failed");
-                        yield Err(e);
+                        if tx.send(Err(e)).await.is_err() {
+                            break;
+                        }
                     }
                 }
+            }
+        });
+        let incoming = async_stream::stream! {
+            while let Some(conn) = rx.recv().await {
+                yield conn;
             }
         };
         tokio::pin!(incoming);
