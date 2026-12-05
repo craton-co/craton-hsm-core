@@ -85,6 +85,11 @@ pub struct DaemonConfig {
     /// automatic CRL refresh (operators must SIGHUP after rotating the CRL).
     #[serde(default = "default_crl_refresh_secs")]
     pub crl_refresh_secs: u64,
+    /// Close a session after this many seconds without a request, so clients
+    /// that disconnect without CloseSession do not hold sessions forever.
+    /// Default: 900 (15 minutes). Set to 0 to disable.
+    #[serde(default = "default_session_idle_timeout_secs")]
+    pub session_idle_timeout_secs: u64,
 }
 
 fn default_bind() -> String {
@@ -119,6 +124,10 @@ fn default_crl_refresh_secs() -> u64 {
     300
 }
 
+fn default_session_idle_timeout_secs() -> u64 {
+    900
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -137,6 +146,7 @@ impl Default for DaemonConfig {
             max_connections: default_max_connections(),
             request_timeout_secs: default_request_timeout_secs(),
             crl_refresh_secs: default_crl_refresh_secs(),
+            session_idle_timeout_secs: default_session_idle_timeout_secs(),
         }
     }
 }

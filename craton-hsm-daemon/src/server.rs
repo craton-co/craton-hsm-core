@@ -159,6 +159,27 @@ pub struct HsmServiceImpl {
     login_cooldown: std::time::Duration,
     /// Timestamp when the daemon was started, used for HealthCheck uptime reporting.
     started_at: Instant,
+    /// Sessions opened through this daemon: owner and last use. Ownership
+    /// keeps one client off another's session; last use drives the idle sweep.
+    sessions: std::sync::Mutex<HashMap<CK_ULONG, OwnedSession>>,
+    /// The client that logged in on each slot. Login state is token-wide in
+    /// PKCS#11, so only this client may use it.
+    slot_logins: std::sync::Mutex<HashMap<CK_ULONG, ClientId>>,
+}
+
+/// Sessions one client may hold open at once, so a single client cannot use
+/// up the token's session limit for everybody else.
+pub(crate) const MAX_SESSIONS_PER_CLIENT: usize = 32;
+
+struct OwnedSession {
+    owner: ClientId,
+    last_used: Instant,
+}
+
+/// Lock a daemon bookkeeping map, recovering from a poisoned lock: the maps
+/// hold no invariant a panic could break halfway.
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl HsmServiceImpl {
@@ -184,6 +205,67 @@ impl HsmServiceImpl {
             max_login_attempts,
             login_cooldown: std::time::Duration::from_secs(login_cooldown_secs),
             started_at: Instant::now(),
+            sessions: std::sync::Mutex::new(HashMap::new()),
+            slot_logins: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A session `client` opened through this daemon. Returns its slot.
+    fn require_session(&self, client: &ClientId, session_handle: u64) -> Result<CK_ULONG, Status> {
+        let handle = to_ck_ulong(session_handle, "session_handle")?;
+        match lock(&self.sessions).get_mut(&handle) {
+            Some(s) if &s.owner == client => s.last_used = Instant::now(),
+            // Same answer as a closed handle: do not confirm other clients' handles.
+            _ => return Err(Status::not_found("Session not found")),
+        }
+        session_slot(&self.hsm, session_handle)
+    }
+
+    /// The token on `slot_id` is logged in, by `client`.
+    fn require_logged_in(&self, client: &ClientId, slot_id: CK_ULONG) -> Result<(), Status> {
+        token_logged_in(&self.hsm, slot_id)?;
+        if lock(&self.slot_logins).get(&slot_id) != Some(client) {
+            return Err(Status::permission_denied(
+                "Not logged in — call Login first",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A session of `client` on a slot `client` logged in. Returns the slot.
+    fn require_authenticated_session(
+        &self,
+        client: &ClientId,
+        session_handle: u64,
+    ) -> Result<CK_ULONG, Status> {
+        let slot_id = self.require_session(client, session_handle)?;
+        self.require_logged_in(client, slot_id)?;
+        Ok(slot_id)
+    }
+
+    /// Close every session unused for `idle` or longer. Clients that vanish
+    /// without CloseSession would otherwise hold their sessions forever.
+    pub fn close_idle_sessions(&self, idle: std::time::Duration) {
+        let stale: Vec<CK_ULONG> = {
+            let mut sessions = lock(&self.sessions);
+            let stale: Vec<CK_ULONG> = sessions
+                .iter()
+                .filter(|(_, s)| s.last_used.elapsed() >= idle)
+                .map(|(h, _)| *h)
+                .collect();
+            for h in &stale {
+                sessions.remove(h);
+            }
+            stale
+        };
+        for handle in stale {
+            let Ok(sess) = self.hsm.session_manager().get_session(handle) else {
+                continue;
+            };
+            let slot_id = sess.read().slot_id;
+            if let Ok(token) = self.hsm.slot_manager().get_token(slot_id) {
+                let _ = self.hsm.session_manager().close_session(handle, &token);
+            }
         }
     }
 
@@ -441,7 +523,7 @@ fn to_ck_ulong(value: u64, field_name: &str) -> Result<CK_ULONG, Status> {
 
 /// Verify that a valid session exists.
 /// Returns the session's slot_id on success.
-fn require_session(hsm: &HsmCore, session_handle: u64) -> Result<CK_ULONG, Status> {
+fn session_slot(hsm: &HsmCore, session_handle: u64) -> Result<CK_ULONG, Status> {
     let handle = to_ck_ulong(session_handle, "session_handle")?;
     let sess = hsm
         .session_manager()
@@ -456,7 +538,7 @@ fn require_session(hsm: &HsmCore, session_handle: u64) -> Result<CK_ULONG, Statu
 /// Uses the atomic `require_login` method instead of the snapshot-based
 /// `login_state()` to prevent TOCTOU races where a concurrent `logout()`
 /// could occur between the check and the protected operation.
-fn require_logged_in(hsm: &HsmCore, slot_id: CK_ULONG) -> Result<(), Status> {
+fn token_logged_in(hsm: &HsmCore, slot_id: CK_ULONG) -> Result<(), Status> {
     let token = hsm
         .slot_manager()
         .get_token(slot_id)
@@ -472,13 +554,6 @@ fn require_logged_in(hsm: &HsmCore, slot_id: CK_ULONG) -> Result<(), Status> {
             "Not logged in — call Login first",
         )),
     }
-}
-
-/// Verify session exists AND token is logged in. Returns slot_id.
-fn require_authenticated_session(hsm: &HsmCore, session_handle: u64) -> Result<CK_ULONG, Status> {
-    let slot_id = require_session(hsm, session_handle)?;
-    require_logged_in(hsm, slot_id)?;
-    Ok(slot_id)
 }
 
 /// (#24) Slot isolation: `StoredObject` now carries a `slot_id` field.
@@ -564,11 +639,28 @@ impl HsmService for HsmServiceImpl {
                 .slot_manager()
                 .get_token(slot_id)
                 .map_err(hsm_err_to_status)?;
+            // Hold the map lock across open + insert so concurrent opens
+            // cannot slip past the per-client cap.
+            let mut sessions = lock(&self.sessions);
+            let owned = sessions.values().filter(|s| s.owner == client_id).count();
+            if owned >= MAX_SESSIONS_PER_CLIENT {
+                return Err(Status::resource_exhausted(
+                    "Too many open sessions for this client",
+                ));
+            }
             let handle = self
                 .hsm
                 .session_manager()
                 .open_session(slot_id, flags as CK_ULONG, &token)
                 .map_err(hsm_err_to_status)?;
+            sessions.insert(
+                handle,
+                OwnedSession {
+                    owner: client_id.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+            drop(sessions);
 
             // (#18) Audit session open
             self.audit(
@@ -596,7 +688,7 @@ impl HsmService for HsmServiceImpl {
             let req = request.into_inner();
             let session_handle = to_ck_ulong(req.session_handle, "session_handle")?;
             // (#2) Derive slot_id from session, not hardcoded 0
-            let slot_id = require_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_session(&client_id, req.session_handle)?;
             let token = self
                 .hsm
                 .slot_manager()
@@ -606,6 +698,7 @@ impl HsmService for HsmServiceImpl {
                 .session_manager()
                 .close_session(session_handle, &token)
                 .map_err(hsm_err_to_status)?;
+            lock(&self.sessions).remove(&session_handle);
 
             // (#18) Audit session close
             self.audit(
@@ -641,7 +734,7 @@ impl HsmService for HsmServiceImpl {
             }
 
             // (#3) Validate the session handle — login requires a valid session per PKCS#11
-            let slot_id = require_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_session(&client_id, req.session_handle)?;
 
             // (#5) Check brute-force throttle on (slot_id, client_id) — keying on
             // slot alone would let any source lock out every other source.
@@ -677,6 +770,7 @@ impl HsmService for HsmServiceImpl {
                     // but session-level checks (e.g. InitPIN's SO check) still
                     // see a public session.
                     let _ = self.hsm.session_manager().login_all(slot_id, user_type_ck);
+                    lock(&self.slot_logins).insert(slot_id, client_id.clone());
 
                     // (#5) Clear failed attempts on success
                     self.clear_login_attempts(&throttle_key);
@@ -730,8 +824,8 @@ impl HsmService for HsmServiceImpl {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
 
-            // (#3) Validate the session handle — logout requires a valid session per PKCS#11
-            let slot_id = require_session(&self.hsm, req.session_handle)?;
+            // Only the client that logged in may log the token out.
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             // (#2) Use slot from session, not hardcoded 0
             let token = self
@@ -741,6 +835,7 @@ impl HsmService for HsmServiceImpl {
                 .map_err(hsm_err_to_status)?;
 
             token.logout().map_err(hsm_err_to_status)?;
+            lock(&self.slot_logins).remove(&slot_id);
 
             // As C_Logout: reset every session on this slot to the public
             // state and zeroize any in-flight operation or find context, so
@@ -765,6 +860,7 @@ impl HsmService for HsmServiceImpl {
         request: Request<GetTokenInfoRequest>,
     ) -> Result<Response<GetTokenInfoResponse>, Status> {
         blocking(|| {
+            let client_id = client_id_from_request(&request);
             let req = request.into_inner();
             let slot_id = to_ck_ulong(req.slot_id, "slot_id")?;
 
@@ -773,7 +869,7 @@ impl HsmService for HsmServiceImpl {
             // on this slot. This prevents reconnaissance of token state (login_state,
             // session counts, initialized status) by unauthenticated callers.
             if req.session_handle != 0 {
-                let session_slot = require_session(&self.hsm, req.session_handle)?;
+                let session_slot = self.require_session(&client_id, req.session_handle)?;
                 if session_slot != slot_id {
                     return Err(Status::permission_denied(
                         "Session does not belong to the requested slot",
@@ -841,6 +937,14 @@ impl HsmService for HsmServiceImpl {
                 .slot_manager()
                 .get_token(slot_id)
                 .map_err(hsm_err_to_status)?;
+            // PKCS#11 CKR_SESSION_EXISTS: a remote caller must not re-initialize
+            // the token under other clients' open sessions.
+            if token.session_count() > 0 {
+                req.so_pin.zeroize();
+                return Err(Status::failed_precondition(
+                    "Sessions are open on this token; close them before InitToken",
+                ));
+            }
 
             let mut label_bytes = [b' '; 32];
             let copy_len = req.label.len().min(32);
@@ -909,7 +1013,7 @@ impl HsmService for HsmServiceImpl {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
 
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1010,7 +1114,7 @@ impl HsmService for HsmServiceImpl {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
 
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1363,7 +1467,7 @@ impl HsmService for HsmServiceImpl {
             let object_handle = to_ck_ulong(req.object_handle, "object_handle")?;
 
             // Require a valid, authenticated session
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             // Enforce slot isolation: verify object belongs to this session's slot
             {
@@ -1409,7 +1513,7 @@ impl HsmService for HsmServiceImpl {
             // private object handles to unauthenticated callers via TOCTOU races.
             // Per PKCS#11, FindObjects with CKA_PRIVATE=true filtering depends on
             // login state — requiring authentication eliminates the race entirely.
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let template = proto_attrs_to_template(&req.template)?;
             let token = self
@@ -1464,7 +1568,7 @@ impl HsmService for HsmServiceImpl {
             let object_handle = to_ck_ulong(req.object_handle, "object_handle")?;
 
             // (#8) Require a valid session
-            let slot_id = require_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_session(&client_id, req.session_handle)?;
 
             let obj_lock = self
                 .hsm
@@ -1489,7 +1593,7 @@ impl HsmService for HsmServiceImpl {
                     .unwrap_or(false);
 
             if is_private {
-                require_logged_in(&self.hsm, slot_id)?;
+                self.require_logged_in(&client_id, slot_id)?;
             }
 
             let mut attrs = Vec::new();
@@ -1538,7 +1642,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1662,7 +1766,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1825,7 +1929,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1949,7 +2053,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2067,13 +2171,14 @@ impl HsmService for HsmServiceImpl {
         request: Request<DigestRequest>,
     ) -> Result<Response<DigestResponse>, Status> {
         blocking(|| {
+            let client_id = client_id_from_request(&request);
             let req = request.into_inner();
 
             // (#29) Require authentication for digest to prevent CPU exhaustion by
             // unauthenticated callers. While PKCS#11 only requires a session for C_Digest,
             // the daemon enforces login to limit the attack surface for DoS via large
             // hash payloads (up to max_digest_length).
-            require_authenticated_session(&self.hsm, req.session_handle)?;
+            self.require_authenticated_session(&client_id, req.session_handle)?;
 
             // (#13) Bound digest data size to prevent CPU exhaustion
             if req.data.len() > self.max_digest_length as usize {
@@ -2106,7 +2211,7 @@ impl HsmService for HsmServiceImpl {
 
             // (#3-fix) Require authentication to prevent DRBG exhaustion by
             // unauthenticated callers, consistent with digest() (#29).
-            require_authenticated_session(&self.hsm, req.session_handle)?;
+            self.require_authenticated_session(&client_id, req.session_handle)?;
 
             // (#19) Validate length fits in u32 before comparison to prevent truncation
             let length: u32 = req.length.try_into().map_err(|_| {
@@ -2155,7 +2260,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2258,7 +2363,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2389,7 +2494,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2598,7 +2703,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2729,7 +2834,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2865,7 +2970,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let object_handle = to_ck_ulong(req.object_handle, "object_handle")?;
 
@@ -2976,7 +3081,7 @@ impl HsmService for HsmServiceImpl {
             let mut req = request.into_inner();
 
             // InitPIN requires SO to be logged in — the session must exist and be authenticated
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             // C_InitPIN requires SO login — verify session state
             let session = self
@@ -3031,7 +3136,7 @@ impl HsmService for HsmServiceImpl {
             let mut req = request.into_inner();
 
             // SetPIN requires the user (or SO) to be logged in
-            let slot_id = require_authenticated_session(&self.hsm, req.session_handle)?;
+            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
             let token = self
                 .hsm
@@ -3889,5 +3994,118 @@ mod tests {
             decap_secret, derive_secret,
             "DeriveKey secret must match DecapsulateKey secret"
         );
+    }
+
+    // ── Client binding, session limits (security audit 2026-12) ─────────────
+
+    /// A request as it arrives from another peer address.
+    fn from_peer<T>(msg: T, last_octet: u8) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(std::net::SocketAddr::from(([10, 0, 0, last_octet], 40000))),
+            });
+        req
+    }
+
+    fn find_req(session_handle: u64) -> FindObjectsRequest {
+        FindObjectsRequest {
+            session_handle,
+            template: vec![],
+            max_count: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn other_client_cannot_ride_a_login() {
+        let service = make_derive_service(false);
+        let _owner = user_session(&service).await;
+        let other = service
+            .open_session(from_peer(
+                OpenSessionRequest {
+                    slot_id: 0,
+                    read_write: true,
+                },
+                2,
+            ))
+            .await
+            .expect("open_session")
+            .into_inner()
+            .session_handle;
+        let err = service
+            .find_objects(from_peer(find_req(other), 2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn other_client_cannot_use_or_log_out_a_session() {
+        let service = make_derive_service(false);
+        let owned = user_session(&service).await;
+        let err = service
+            .logout(from_peer(
+                LogoutRequest {
+                    session_handle: owned,
+                },
+                3,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let err = service
+            .find_objects(from_peer(find_req(owned), 3))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn init_token_refused_while_sessions_are_open() {
+        let service = make_derive_service(false);
+        let _owner = user_session(&service).await;
+        let err = service
+            .init_token(from_peer(
+                InitTokenRequest {
+                    slot_id: 0,
+                    so_pin: b"sopin123".to_vec(),
+                    label: "Taken".into(),
+                },
+                4,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn one_client_cannot_take_every_session() {
+        let service = make_derive_service(false);
+        init_token(&service).await;
+        for _ in 0..MAX_SESSIONS_PER_CLIENT {
+            open(&service, false).await;
+        }
+        let err = service
+            .open_session(Request::new(OpenSessionRequest {
+                slot_id: 0,
+                read_write: false,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_are_closed() {
+        let service = make_derive_service(false);
+        init_token(&service).await;
+        let session = open(&service, false).await;
+        service.close_idle_sessions(std::time::Duration::ZERO);
+        assert!(service
+            .hsm
+            .session_manager()
+            .get_session(session as CK_ULONG)
+            .is_err());
     }
 }
