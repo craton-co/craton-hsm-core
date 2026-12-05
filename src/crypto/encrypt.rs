@@ -39,7 +39,7 @@ static GCM_ENCRYPT_COUNTERS: std::sync::LazyLock<dashmap::DashMap<[u8; 32], Atom
 /// occupies the upper 4 bytes of the 12-byte nonce; the lower 8 bytes are
 /// the monotonic counter. This guarantees nonce uniqueness within a single
 /// HSM lifetime (counter) and across restarts (random prefix).
-static GCM_NONCE_PREFIXES: std::sync::LazyLock<dashmap::DashMap<[u8; 32], [u8; 4]>> =
+static GCM_NONCE_PREFIXES: std::sync::LazyLock<dashmap::DashMap<[u8; 32], [u8; 8]>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 
 /// Maximum number of AES-GCM encryptions permitted per key.
@@ -76,6 +76,7 @@ pub fn remove_gcm_counter(key: &[u8]) {
     GCM_NONCE_PREFIXES.remove(&kid);
     // Also remove IV tracking for this key
     CBC_CTR_IV_TRACKER.remove(&kid);
+    CTR_NONCE_TRACKER.remove(&kid);
     GCM_IV_TRACKER.remove(&kid);
 }
 
@@ -112,17 +113,28 @@ fn gcm_key_id(key: &[u8]) -> [u8; 32] {
 /// Uses `entry().or_try_insert_with()` to atomically generate-and-insert,
 /// preventing a TOCTOU race where concurrent first-use of the same key
 /// could generate different prefixes and cause nonce reuse.
-fn gcm_nonce_prefix(key: &[u8]) -> HsmResult<[u8; 4]> {
+fn gcm_nonce_prefix(key: &[u8]) -> HsmResult<[u8; 8]> {
     let kid = gcm_key_id(key);
     let entry = GCM_NONCE_PREFIXES
         .entry(kid)
-        .or_try_insert_with(|| -> HsmResult<[u8; 4]> {
-            let mut prefix = [0u8; 4];
+        .or_try_insert_with(|| -> HsmResult<[u8; 8]> {
+            let mut prefix = [0u8; 8];
             let mut drbg = crate::crypto::drbg::HmacDrbg::new()?;
             drbg.generate(&mut prefix)?;
             Ok(prefix)
         })?;
     Ok(*entry.value())
+}
+
+/// Module-generated GCM nonce: random 8-byte per-key prefix || 32-bit counter.
+/// 64 random bits keep prefixes apart across process restarts and processes;
+/// the counter fits because the per-key cap is 2^31.
+fn gcm_nonce(key: &[u8], count: u64) -> HsmResult<[u8; 12]> {
+    let count = u32::try_from(count).map_err(|_| HsmError::GeneralError)?;
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(&gcm_nonce_prefix(key)?);
+    nonce[8..].copy_from_slice(&count.to_be_bytes());
+    Ok(nonce)
 }
 
 // ============================================================================
@@ -150,6 +162,12 @@ fn gcm_nonce_prefix(key: &[u8]) -> HsmResult<[u8; 4]> {
 static CBC_CTR_IV_TRACKER: std::sync::LazyLock<
     dashmap::DashMap<[u8; 32], Mutex<HashSet<[u8; 16]>>>,
 > = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Per-key set of AES-CTR nonce halves (the first 8 IV bytes). Tracking the
+/// whole 16-byte IV misses IV X-1, whose keystream overlaps X's one block in.
+/// Cleared together with `CBC_CTR_IV_TRACKER`.
+static CTR_NONCE_TRACKER: std::sync::LazyLock<dashmap::DashMap<[u8; 32], Mutex<HashSet<[u8; 8]>>>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 
 /// Maximum number of tracked IVs per key before eviction.
 /// Prevents unbounded memory growth for long-running sessions.
@@ -242,6 +260,30 @@ fn check_iv_reuse_in<const N: usize>(
 /// Reset CBC/CTR IV trackers. Called alongside GCM counter reset on C_Initialize.
 pub fn reset_iv_trackers() {
     CBC_CTR_IV_TRACKER.clear();
+    CTR_NONCE_TRACKER.clear();
+}
+
+/// IV rules every backend applies before an AES-CBC encryption.
+pub(crate) fn check_cbc_encrypt_iv(key: &[u8], iv: &[u8], data_len: usize) -> HsmResult<()> {
+    if data_len > AES_CBC_CTR_MAX_PLAINTEXT {
+        return Err(HsmError::DataLenRange);
+    }
+    let iv: &[u8; 16] = iv.try_into().map_err(|_| HsmError::MechanismParamInvalid)?;
+    // An all-zero IV almost always means an uninitialized buffer.
+    if iv.iter().all(|&b| b == 0) {
+        tracing::error!("AES-CBC encrypt rejected: all-zero IV is not permitted");
+        return Err(HsmError::MechanismParamInvalid);
+    }
+    check_iv_reuse(key, iv, "AES-CBC")
+}
+
+/// IV rules every backend applies before an AES-CTR encryption.
+pub(crate) fn check_ctr_encrypt_iv(key: &[u8], iv: &[u8], data: &[u8]) -> HsmResult<()> {
+    aes_ctr_validate(key, iv, data)?;
+    let nonce: &[u8; 8] = iv[..8]
+        .try_into()
+        .map_err(|_| HsmError::MechanismParamInvalid)?;
+    check_iv_reuse_in(&CTR_NONCE_TRACKER, key, nonce, "AES-CTR")
 }
 
 // ============================================================================
@@ -317,15 +359,9 @@ pub fn aes_256_gcm_encrypt(key: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
     let aes_key = Key::<Aes256Gcm>::from_slice(key);
     let cipher = Aes256Gcm::new(aes_key);
 
-    // Build deterministic nonce: random_prefix (4 bytes) || counter (8 bytes).
-    // The random prefix is generated once per key via DRBG and cached.
-    // The counter is monotonically increasing and unique per encryption,
-    // so nonce collisions are impossible within a single HSM lifetime.
+    // Deterministic nonce: see gcm_nonce.
     // The random prefix provides uniqueness across restarts.
-    let prefix = gcm_nonce_prefix(key)?;
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[..4].copy_from_slice(&prefix);
-    nonce_bytes[4..].copy_from_slice(&count.to_be_bytes());
+    let nonce_bytes = gcm_nonce(key, count)?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
@@ -389,11 +425,8 @@ pub fn aes_256_gcm_encrypt_with_aad(
     let aes_key = Key::<Aes256Gcm>::from_slice(key);
     let cipher = Aes256Gcm::new(aes_key);
 
-    // Deterministic nonce: random_prefix (4 bytes) || counter (8 bytes)
-    let prefix = gcm_nonce_prefix(key)?;
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[..4].copy_from_slice(&prefix);
-    nonce_bytes[4..].copy_from_slice(&count.to_be_bytes());
+    // Deterministic nonce: see gcm_nonce
+    let nonce_bytes = gcm_nonce(key, count)?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let payload = Payload {
@@ -485,6 +518,12 @@ pub fn check_gcm_caller_iv(key: &[u8], iv: &[u8]) -> HsmResult<()> {
         return Err(HsmError::MechanismParamInvalid);
     }
 
+    // The module's own nonces start with the key's prefix: a caller IV there
+    // could replay one of them.
+    if iv[..8] == gcm_nonce_prefix(key)? {
+        tracing::error!("AES-GCM: caller IV collides with module nonce space");
+        return Err(HsmError::MechanismParamInvalid);
+    }
     check_iv_reuse_in(&GCM_IV_TRACKER, key, iv, "AES-GCM")?;
 
     let counter = GCM_ENCRYPT_COUNTERS
@@ -614,39 +653,7 @@ pub fn aes_cbc_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec
 
     tracing::warn!("AES-CBC encrypt: unauthenticated mode — prefer AES-GCM for new applications");
 
-    if plaintext.len() > AES_CBC_CTR_MAX_PLAINTEXT {
-        return Err(HsmError::DataLenRange);
-    }
-
-    if iv.len() != 16 {
-        return Err(HsmError::MechanismParamInvalid);
-    }
-
-    // Security hardening: reject all-zero IV.
-    //
-    // While PKCS#11 does not explicitly forbid a zero IV, an all-zero IV
-    // almost always indicates an uninitialized buffer or a caller that
-    // forgot to generate a random IV. Accepting it silently would mask
-    // critical IV-reuse bugs that destroy CBC confidentiality.
-    //
-    // This is an intentional deviation from strict PKCS#11 compatibility
-    // in favor of defense-in-depth. No legitimate use case for zero IV
-    // in CBC mode is known.
-    if iv.iter().all(|&b| b == 0) {
-        tracing::error!(
-            "AES-CBC encrypt rejected: all-zero IV is not permitted (likely uninitialized)"
-        );
-        return Err(HsmError::MechanismParamInvalid);
-    }
-
-    tracing::warn!(
-        "AES-CBC encrypt invoked — this is non-authenticated encryption. \
-         Prefer AES-GCM or apply encrypt-then-MAC to prevent padding oracle attacks."
-    );
-
-    // IV-reuse detection: reject if same IV has been used with this key before
-    let iv_array: [u8; 16] = iv.try_into().unwrap(); // length already validated
-    check_iv_reuse(key, &iv_array, "AES-CBC")?;
+    check_cbc_encrypt_iv(key, iv, plaintext.len())?;
 
     match key.len() {
         16 => {
@@ -777,26 +784,10 @@ pub fn aes_cbc_encrypt_unpadded(key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmR
 
     tracing::warn!("AES-CBC encrypt: unauthenticated mode — prefer AES-GCM for new applications");
 
-    if plaintext.is_empty()
-        || plaintext.len() % 16 != 0
-        || plaintext.len() > AES_CBC_CTR_MAX_PLAINTEXT
-    {
+    if plaintext.is_empty() || plaintext.len() % 16 != 0 {
         return Err(HsmError::DataLenRange);
     }
-
-    if iv.len() != 16 {
-        return Err(HsmError::MechanismParamInvalid);
-    }
-
-    if iv.iter().all(|&b| b == 0) {
-        tracing::error!(
-            "AES-CBC encrypt rejected: all-zero IV is not permitted (likely uninitialized)"
-        );
-        return Err(HsmError::MechanismParamInvalid);
-    }
-
-    let iv_array: [u8; 16] = iv.try_into().unwrap();
-    check_iv_reuse(key, &iv_array, "AES-CBC")?;
+    check_cbc_encrypt_iv(key, iv, plaintext.len())?;
 
     match key.len() {
         16 => {
@@ -944,11 +935,8 @@ pub fn aes_ctr_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec
         "AES-CTR encrypt: unauthenticated, malleable mode — prefer AES-GCM for new applications"
     );
 
-    aes_ctr_validate(key, iv, plaintext)?;
-
-    // IV-reuse detection on encrypt: CTR nonce reuse is catastrophic (two-time pad).
-    let iv_array: [u8; 16] = iv.try_into().unwrap(); // length validated above
-    check_iv_reuse(key, &iv_array, "AES-CTR")?;
+    // CTR nonce reuse is catastrophic (two-time pad).
+    check_ctr_encrypt_iv(key, iv, plaintext)?;
 
     aes_ctr_apply(key, iv, plaintext)
 }
@@ -998,7 +986,7 @@ pub fn aes_ctr_crypt(key: &[u8], iv: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
 }
 
 /// Shared validation for AES-CTR operations.
-fn aes_ctr_validate(key: &[u8], iv: &[u8], data: &[u8]) -> HsmResult<()> {
+pub(crate) fn aes_ctr_validate(key: &[u8], iv: &[u8], data: &[u8]) -> HsmResult<()> {
     if data.len() > AES_CBC_CTR_MAX_PLAINTEXT {
         return Err(HsmError::DataLenRange);
     }

@@ -607,3 +607,31 @@ fn test_hybrid_ecdsa_scalar_not_readable() {
     let value = read_attribute(&obj, CKA_EC_POINT, true).ok().flatten();
     assert_ne!(value, Some(vec![0x42; 32]), "hybrid ECDSA scalar leaked");
 }
+
+/// A caller-chosen GCM IV must never equal a nonce the module generated for
+/// the same key: replaying one recovers the keystream and the GHASH key.
+#[test]
+fn test_gcm_caller_iv_cannot_replay_module_nonce() {
+    let key = [0x5Au8; 32];
+    let out = encrypt::aes_256_gcm_encrypt_with_aad(&key, b"victim data", b"").unwrap();
+    let module_nonce = &out[..12];
+    assert!(
+        encrypt::check_gcm_caller_iv(&key, module_nonce).is_err(),
+        "caller IV equal to a module-generated nonce was accepted"
+    );
+}
+
+/// CTR keystreams overlap when two IVs differ only in the counter half: IV
+/// X-1 reproduces X's keystream one block later. Such an IV must be refused.
+#[test]
+fn test_ctr_rejects_overlapping_counter_block() {
+    let key = [0x3Cu8; 32];
+    let mut iv = [0x11u8; 16];
+    iv[15] = 0x05;
+    encrypt::aes_ctr_encrypt(&key, &iv, &[0u8; 64]).unwrap();
+    iv[15] = 0x04;
+    assert!(
+        encrypt::aes_ctr_encrypt(&key, &iv, &[0u8; 64]).is_err(),
+        "overlapping CTR keystream accepted"
+    );
+}
