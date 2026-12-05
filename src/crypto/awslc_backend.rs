@@ -627,9 +627,7 @@ impl CryptoBackend for AwsLcBackend {
     }
 
     fn aes_cbc_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
-        if iv.len() != 16 {
-            return Err(HsmError::MechanismParamInvalid);
-        }
+        crate::crypto::encrypt::check_cbc_encrypt_iv(key, iv, plaintext.len())?;
 
         let cipher_alg = match key.len() {
             16 => &cipher::AES_128,
@@ -681,10 +679,12 @@ impl CryptoBackend for AwsLcBackend {
     }
 
     fn aes_ctr_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
+        crate::crypto::encrypt::check_ctr_encrypt_iv(key, iv, plaintext)?;
         aes_ctr_crypt_inner(key, iv, plaintext)
     }
 
     fn aes_ctr_decrypt(&self, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> HsmResult<Vec<u8>> {
+        crate::crypto::encrypt::aes_ctr_validate(key, iv, ciphertext)?;
         aes_ctr_crypt_inner(key, iv, ciphertext)
     }
 
