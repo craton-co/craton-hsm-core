@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Craton Software Company
+use super::{load_config, prompt_unlock_store};
 use craton_hsm::config::config::HsmConfig;
 use craton_hsm::core::HsmCore;
 use craton_hsm::pkcs11_abi::constants::CKU_SO;
@@ -158,17 +159,11 @@ fn set_restrictive_permissions(path: &str) -> Result<(), Box<dyn std::error::Err
     }
 }
 
-fn load_config(path: &str) -> Result<HsmConfig, Box<dyn std::error::Error>> {
-    let config = HsmConfig::load_from_path(path)?;
-    config
-        .validate()
-        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
-    Ok(config)
-}
-
 pub fn create_backup(config_path: &str, output: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = load_config(config_path)?;
     let hsm = HsmCore::new(&config);
+    // The user PIN both authorizes the export and unlocks the objects to export.
+    prompt_unlock_store(&hsm, &config)?;
 
     // Prompt for passphrase interactively (never via CLI arg)
     let passphrase = prompt_passphrase(true)?;
@@ -258,7 +253,11 @@ pub fn restore_backup(config_path: &str, input: &str) -> Result<(), Box<dyn std:
         &backup_data,
         &passphrase,
         None,
-        |hsm| authenticate_so(hsm, ADMIN_SLOT_ID),
+        // Restored objects persist only into an unlocked store.
+        |hsm| {
+            authenticate_so(hsm, ADMIN_SLOT_ID)?;
+            prompt_unlock_store(hsm, &config)
+        },
     )
 }
 
@@ -695,5 +694,50 @@ mod tests {
         let h2 = 4002u64 as craton_hsm::pkcs11_abi::types::CK_OBJECT_HANDLE;
         assert!(hsm.object_store().get_object(h1).is_ok());
         assert!(hsm.object_store().get_object(h2).is_ok());
+    }
+
+    /// Regression: the CLI used to restore into a store it never unlocked, so
+    /// restored token objects were gone at the next start while the replay
+    /// guard had already burned the backup.
+    #[test]
+    fn restored_token_objects_survive_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = make_test_config(tmp.path());
+        config.token.persist_objects = true;
+        let config_path = write_dummy_config(tmp.path());
+        let mut obj = make_test_object(4001);
+        obj.token_object = true;
+        let blob = make_backup_blob(&config, &[obj]);
+        {
+            let hsm = HsmCore::new(&config);
+            let token = hsm.slot_manager().get_token(0).unwrap();
+            let mut label = [b' '; 32];
+            label[..4].copy_from_slice(b"Test");
+            token.init_token(b"sopin123", &label).unwrap();
+            token.login(CKU_SO, b"sopin123").unwrap();
+            token.init_pin(b"userpin1").unwrap();
+            token.logout().unwrap();
+            restore_backup_core(
+                &hsm,
+                &config,
+                config_path.to_str().unwrap(),
+                &blob,
+                TEST_PASSPHRASE,
+                Some(backup::PersistentReplayGuard::in_memory()),
+                |hsm| super::super::unlock_store(hsm, &config, b"userpin1"),
+            )
+            .expect("restore");
+        }
+        let hsm = HsmCore::new(&config);
+        super::super::unlock_store(&hsm, &config, b"userpin1").expect("unlock");
+        assert_eq!(hsm.object_store().find_objects(&[], true).len(), 1);
+    }
+
+    #[test]
+    fn unlock_store_refuses_when_objects_are_not_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = make_test_config(tmp.path());
+        let hsm = HsmCore::new(&config);
+        assert!(super::super::unlock_store(&hsm, &config, b"userpin1").is_err());
     }
 }
