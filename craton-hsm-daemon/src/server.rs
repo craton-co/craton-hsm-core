@@ -243,6 +243,26 @@ impl HsmServiceImpl {
         Ok(slot_id)
     }
 
+    /// An authenticated session that may write objects (PKCS#11 refuses
+    /// object creation and destruction from read-only sessions).
+    fn require_rw_session(
+        &self,
+        client: &ClientId,
+        session_handle: u64,
+    ) -> Result<CK_ULONG, Status> {
+        let slot_id = self.require_authenticated_session(client, session_handle)?;
+        let handle = to_ck_ulong(session_handle, "session_handle")?;
+        let sess = self
+            .hsm
+            .session_manager()
+            .get_session(handle)
+            .map_err(hsm_err_to_status)?;
+        if !sess.read().is_rw() {
+            return Err(Status::permission_denied("Session is read-only"));
+        }
+        Ok(slot_id)
+    }
+
     /// Close every session unused for `idle` or longer. Clients that vanish
     /// without CloseSession would otherwise hold their sessions forever.
     pub fn close_idle_sessions(&self, idle: std::time::Duration) {
@@ -1013,7 +1033,7 @@ impl HsmService for HsmServiceImpl {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
 
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1114,7 +1134,7 @@ impl HsmService for HsmServiceImpl {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
 
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -1467,7 +1487,7 @@ impl HsmService for HsmServiceImpl {
             let object_handle = to_ck_ulong(req.object_handle, "object_handle")?;
 
             // Require a valid, authenticated session
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             // Enforce slot isolation: verify object belongs to this session's slot
             {
@@ -1676,6 +1696,7 @@ impl HsmService for HsmServiceImpl {
             if !key.can_sign {
                 return Err(Status::permission_denied("Key cannot be used for signing"));
             }
+            check_key_use(&key, mech_type, true, "sign")?;
 
             let key_material = key
                 .key_material
@@ -1804,6 +1825,7 @@ impl HsmService for HsmServiceImpl {
                     "Key cannot be used for verification",
                 ));
             }
+            check_key_use(&key, mech_type, false, "verify")?;
 
             let valid = match key.key_type {
                 Some(CKK_RSA) => {
@@ -1965,6 +1987,7 @@ impl HsmService for HsmServiceImpl {
                     "Key cannot be used for encryption",
                 ));
             }
+            check_key_use(&key, mech_type, false, "encrypt")?;
 
             let encrypted_data = match mech_type {
                 CKM_AES_GCM => {
@@ -2089,6 +2112,7 @@ impl HsmService for HsmServiceImpl {
                     "Key cannot be used for decryption",
                 ));
             }
+            check_key_use(&key, mech_type, true, "decrypt")?;
 
             let data = match mech_type {
                 CKM_AES_GCM => {
@@ -2297,6 +2321,7 @@ impl HsmService for HsmServiceImpl {
             if !wrap_key.can_wrap {
                 return Err(Status::permission_denied("Key cannot be used for wrapping"));
             }
+            check_key_use(&wrap_key, mech_type, false, "wrap")?;
 
             // Get key to wrap
             let target_obj = self
@@ -2363,7 +2388,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2402,6 +2427,7 @@ impl HsmService for HsmServiceImpl {
                     "Key cannot be used for unwrapping",
                 ));
             }
+            check_key_use(&unwrap_key, mech_type, true, "unwrap")?;
 
             let unwrapping_material = unwrap_key
                 .key_material
@@ -2494,7 +2520,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2703,7 +2729,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2834,7 +2860,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let mech = req
                 .mechanism
@@ -2970,7 +2996,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let req = request.into_inner();
-            let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
+            let slot_id = self.require_rw_session(&client_id, req.session_handle)?;
 
             let object_handle = to_ck_ulong(req.object_handle, "object_handle")?;
 
@@ -2998,40 +3024,35 @@ impl HsmService for HsmServiceImpl {
                 return Err(Status::permission_denied("Object is not copyable"));
             }
 
-            let mut new_obj =
-                craton_hsm::store::object::StoredObject::new(new_handle_val, src.class);
-            new_obj.slot_id = slot_id;
-            new_obj.key_type = src.key_type;
-            new_obj.value_len = src.value_len;
-            new_obj.key_material = src.key_material.clone();
-            new_obj.modulus = src.modulus.clone();
-            new_obj.modulus_bits = src.modulus_bits;
-            new_obj.public_exponent = src.public_exponent.clone();
-            new_obj.ec_params = src.ec_params.clone();
-            new_obj.ec_point = src.ec_point.clone();
-            new_obj.can_encrypt = src.can_encrypt;
-            new_obj.can_decrypt = src.can_decrypt;
-            new_obj.can_sign = src.can_sign;
-            new_obj.can_verify = src.can_verify;
-            new_obj.can_wrap = src.can_wrap;
-            new_obj.can_unwrap = src.can_unwrap;
-            new_obj.can_derive = src.can_derive;
-            new_obj.sensitive = src.sensitive;
-            new_obj.extractable = src.extractable;
-            new_obj.private = src.private;
-            new_obj.label = src.label.clone();
-            new_obj.token_object = src.token_object;
-            new_obj.id = src.id.clone();
+            // Clone everything (lifecycle state, dates, trust flags) and change
+            // only what a copy must: its handle.
+            let mut new_obj = src.clone();
+            new_obj.handle = new_handle_val;
 
             // Save source security attributes before releasing the read lock
             let src_sensitive = src.sensitive;
             let src_extractable = src.extractable;
+            let src_modifiable = src.modifiable;
 
             drop(src);
 
             // Apply template overrides
             let template = proto_attrs_to_template(&req.template)?;
             for (attr_type, value) in &template {
+                // Same copy rules as C_CopyObject: identity and trust stay as they are.
+                if matches!(
+                    *attr_type,
+                    CKA_CLASS
+                        | CKA_KEY_TYPE
+                        | CKA_VALUE
+                        | CKA_TRUSTED
+                        | CKA_WRAP_WITH_TRUSTED
+                        | CKA_ALWAYS_AUTHENTICATE
+                ) {
+                    return Err(Status::permission_denied(
+                        "Attribute cannot be changed on copy",
+                    ));
+                }
                 craton_hsm::store::attributes::apply_attribute(&mut new_obj, *attr_type, value)
                     .map_err(hsm_err_to_status)?;
             }
@@ -3040,6 +3061,11 @@ impl HsmService for HsmServiceImpl {
             if src_sensitive && !new_obj.sensitive {
                 return Err(Status::permission_denied(
                     "Cannot weaken CKA_SENSITIVE on copy",
+                ));
+            }
+            if !src_modifiable && new_obj.modifiable {
+                return Err(Status::permission_denied(
+                    "Cannot weaken CKA_MODIFIABLE on copy",
                 ));
             }
             // PKCS#11 §5.7: CKA_EXTRACTABLE can only be set to FALSE, never weakened
@@ -3255,6 +3281,19 @@ fn is_p384_ec_params(ec_params: &[u8]) -> bool {
 /// Security principle: PIN/auth errors are deliberately vague to prevent oracle attacks.
 /// Operational errors (bad mechanism, invalid template, etc.) are descriptive so clients
 /// can diagnose and fix their requests.
+/// The key checks `C_*Init` runs, shared by every daemon crypto handler:
+/// the key type fits the mechanism and its lifecycle allows the operation.
+fn check_key_use(
+    key: &craton_hsm::store::object::StoredObject,
+    mechanism: CK_ULONG,
+    private_side: bool,
+    operation: &str,
+) -> Result<(), Status> {
+    craton_hsm::pkcs11_abi::functions::check_key_for_mechanism(mechanism, key, private_side)
+        .map_err(|_| Status::invalid_argument("Key type does not fit the mechanism"))?;
+    key.check_lifecycle(operation).map_err(hsm_err_to_status)
+}
+
 fn hsm_err_to_status(e: craton_hsm::error::HsmError) -> Status {
     // Log the full detail server-side for debugging (before moving e)
     tracing::debug!(error = ?e, "HSM operation failed");
@@ -4107,5 +4146,114 @@ mod tests {
             .session_manager()
             .get_session(session as CK_ULONG)
             .is_err());
+    }
+
+    fn sign_req(session: u64, mechanism: CK_ULONG, key: u64) -> Request<SignRequest> {
+        Request::new(SignRequest {
+            session_handle: session,
+            mechanism: Some(Mechanism {
+                mechanism_type: mechanism as u64,
+                parameter: Vec::new(),
+            }),
+            key_handle: key,
+            data: b"message".to_vec(),
+        })
+    }
+
+    #[tokio::test]
+    async fn sign_refuses_a_key_of_the_wrong_type() {
+        let service = make_derive_service(false);
+        let session = user_session(&service).await;
+        let (_, ec_priv) = p384_key_pair(&service, session).await;
+        let err = service
+            .sign(sign_req(session, CKM_SHA256_RSA_PKCS, ec_priv))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn expired_key_cannot_sign() {
+        let service = make_derive_service(false);
+        let session = user_session(&service).await;
+        let resp = service
+            .generate_key_pair(Request::new(GenerateKeyPairRequest {
+                session_handle: session,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_EC_KEY_PAIR_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                public_template: vec![attr(CKA_EC_PARAMS, P384_OID.to_vec())],
+                private_template: vec![attr(CKA_END_DATE, b"20000101".to_vec())],
+            }))
+            .await
+            .expect("generate_key_pair")
+            .into_inner();
+        let err = service
+            .sign(sign_req(session, CKM_ECDSA, resp.private_key_handle))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn copy_keeps_the_source_lifecycle() {
+        let service = make_derive_service(false);
+        let session = user_session(&service).await;
+        let resp = service
+            .generate_key_pair(Request::new(GenerateKeyPairRequest {
+                session_handle: session,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_EC_KEY_PAIR_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                public_template: vec![attr(CKA_EC_PARAMS, P384_OID.to_vec())],
+                private_template: vec![attr(CKA_END_DATE, b"20000101".to_vec())],
+            }))
+            .await
+            .expect("generate_key_pair")
+            .into_inner();
+        let copy = service
+            .copy_object(Request::new(CopyObjectRequest {
+                session_handle: session,
+                object_handle: resp.private_key_handle,
+                template: vec![],
+            }))
+            .await
+            .expect("copy_object")
+            .into_inner()
+            .new_object_handle;
+        let err = service
+            .sign(sign_req(session, CKM_ECDSA, copy))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn read_only_session_cannot_create_keys() {
+        let service = make_derive_service(false);
+        let _rw = user_session(&service).await;
+        let ro = service
+            .open_session(Request::new(OpenSessionRequest {
+                slot_id: 0,
+                read_write: false,
+            }))
+            .await
+            .expect("open_session")
+            .into_inner()
+            .session_handle;
+        let err = service
+            .generate_key(Request::new(GenerateKeyRequest {
+                session_handle: ro,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_AES_KEY_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                template: vec![attr(CKA_VALUE_LEN, ulong(32))],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 }
