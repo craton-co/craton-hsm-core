@@ -557,7 +557,7 @@ fn resolve_pqc_sign_mechanism(
 /// is refused with `CKR_KEY_TYPE_INCONSISTENT`, which ranks above
 /// `CKR_KEY_FUNCTION_NOT_PERMITTED`, so callers run this before the usage check.
 /// `private_side` is true for sign, sign-recover, decrypt, unwrap and derive.
-fn check_key_for_mechanism(
+pub fn check_key_for_mechanism(
     mechanism: CK_MECHANISM_TYPE,
     obj: &StoredObject,
     private_side: bool,
