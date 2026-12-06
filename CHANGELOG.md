@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-07
+
+### Security
+
+- **C_InitToken**: checks the SO PIN before it wipes anything; a wrong PIN no
+  longer destroys every key.
+- **Login and lockout**: logout no longer resets the other role's failed-login
+  counter, and an SO login no longer opens the user's private objects.
+- **Private keys**: `C_WrapKey`, `C_DeriveKey`, `C_DestroyObject` and
+  `C_DigestKey` need a user login for private objects. `C_SetOperationState`
+  refuses a different key (`CKR_KEY_CHANGED`).
+- **Trusted wrapping**: only the SO can set `CKA_TRUSTED`; `C_CopyObject`
+  cannot weaken `CKA_WRAP_WITH_TRUSTED`, `CKA_ALWAYS_AUTHENTICATE` or
+  `CKA_MODIFIABLE`. A digest that included `C_DigestKey` cannot be saved.
+- **AES nonces**: 8-byte GCM nonce prefix, caller IVs cannot replay module
+  nonces, CTR counter blocks cannot overlap, and the AWS-LC backend runs the
+  CBC/CTR IV checks.
+- **Persistence**: `C_SetAttributeValue` changes are saved and survive reload;
+  an unreadable token state file locks the token instead of making it blank.
+- **Audit log**: recovery follows rotation, cuts a torn last line, and rejects
+  v1 records in keyed logs.
+- **Daemon**: sessions and logins are bound to the client that made them;
+  `InitToken` is refused while sessions are open; TLS handshakes time out;
+  sessions are capped per client and idle ones are closed
+  (`session_idle_timeout_secs`, default 900); crypto calls check key type and
+  lifecycle; read-only sessions cannot create or destroy objects; `CopyObject`
+  keeps all source state.
+- **Admin CLI**: backup, restore and key commands unlock the persisted object
+  store with the user PIN (backup now asks for it). Previously backups were
+  empty and restored objects were lost.
+- **Dependencies**: `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650);
+  `ed25519-dalek` and `x25519-dalek` 3, which bring `curve25519-dalek` 5.1
+  (RUSTSEC-2026-0620). The minimum Rust version is now 1.85.
+
+
 ## [0.11.4] - 2026-11-28
 
 ### Fixed

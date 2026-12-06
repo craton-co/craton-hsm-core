@@ -21,3 +21,5 @@ craton_hsm_audit.jsonl.*
 # Node.js tooling (used for doc PDF generation only)
 node_modules/
 bun.lock
+
+docs/internal
