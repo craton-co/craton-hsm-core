@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Craton Software Company
-use super::load_config;
+use super::{load_config, prompt_unlock_store, unlock_store};
 use crate::output;
+use craton_hsm::config::config::HsmConfig;
 use craton_hsm::core::HsmCore;
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::types::{CK_ATTRIBUTE_TYPE, CK_OBJECT_HANDLE};
@@ -15,7 +16,7 @@ const MAX_AUTH_ATTEMPTS: u32 = 3;
 /// Authenticate as SO or USER before performing key operations.
 /// Enforces a delay between failed attempts as defense-in-depth against
 /// brute-force, even if the underlying token has its own lockout.
-fn authenticate_user(hsm: &HsmCore) -> CliResult {
+fn authenticate_user(hsm: &HsmCore, config: &HsmConfig) -> CliResult {
     let token = hsm
         .slot_manager()
         .get_token(0)
@@ -44,7 +45,9 @@ fn authenticate_user(hsm: &HsmCore) -> CliResult {
         ))?);
 
         match token.login(ck_user, pin.as_bytes()) {
-            Ok(_) => return Ok(()),
+            // Only the user PIN unlocks the persisted objects.
+            Ok(_) if ck_user == CKU_USER => return unlock_store(hsm, config, pin.as_bytes()),
+            Ok(_) => return prompt_unlock_store(hsm, config),
             Err(_) => {
                 let remaining = MAX_AUTH_ATTEMPTS - attempt;
                 if remaining == 0 {
@@ -80,7 +83,7 @@ pub fn list(config_path: &str, json: bool) -> CliResult {
     let hsm = HsmCore::new(&config);
 
     // Require authentication to view private objects
-    authenticate_user(&hsm)?;
+    authenticate_user(&hsm, &config)?;
 
     let handles = hsm.object_store().find_objects(&[], true);
 
@@ -160,7 +163,7 @@ pub fn import(config_path: &str, file: &str, label: &str, key_type: &str) -> Cli
     let hsm = HsmCore::new(&config);
 
     // Require authentication before importing keys
-    authenticate_user(&hsm)?;
+    authenticate_user(&hsm, &config)?;
 
     // Wrap key data in Zeroizing so it is scrubbed from memory after use.
     // Without this, the raw key bytes from std::fs::read persist in freed
@@ -220,7 +223,7 @@ pub fn delete(config_path: &str, handle: u64, force: bool) -> CliResult {
     let hsm = HsmCore::new(&config);
 
     // Require authentication before deleting keys
-    authenticate_user(&hsm)?;
+    authenticate_user(&hsm, &config)?;
 
     let handle = handle as CK_OBJECT_HANDLE;
 
