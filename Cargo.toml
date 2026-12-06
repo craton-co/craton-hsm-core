@@ -2,7 +2,7 @@
 members = ["tools/craton-hsm-admin", "tools/pkcs11-spy", "craton-hsm-daemon"]
 
 [workspace.package]
-version = "0.11.4"
+version = "0.11.5"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/craton-co/craton-hsm-core"
@@ -17,7 +17,7 @@ description = "A production-grade PKCS#11 v3.0-compliant Software HSM written in
 homepage = "https://github.com/craton-co/craton-hsm-core"
 keywords = ["pkcs11", "hsm", "cryptography", "security", "fips"]
 categories = ["cryptography", "api-bindings"]
-rust-version = "1.80"
+rust-version = "1.85"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -43,8 +43,8 @@ p384 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 p521 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 ecdsa = { version = "0.16", features = ["signing", "verifying", "hazmat"] }
 elliptic-curve = { version = "0.13", features = ["sec1"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 aes-gcm = "0.10"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }

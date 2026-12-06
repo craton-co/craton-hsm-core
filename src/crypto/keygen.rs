@@ -134,8 +134,10 @@ pub fn generate_ec_p521_key_pair() -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
 pub fn generate_ed25519_key_pair() -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
     use ed25519_dalek::SigningKey;
 
-    let mut rng = DrbgRng::new()?;
-    let signing_key = SigningKey::generate(&mut rng);
+    // An Ed25519 secret key is 32 random bytes; take them straight from the DRBG.
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut DrbgRng::new()?, seed.as_mut());
+    let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
 
     Ok((
