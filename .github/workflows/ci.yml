@@ -9,6 +9,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Run JavaScript actions on the Node 24 runtime instead of Node 20.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Unsigned debug/test builds embed the placeholder integrity key; POST needs this bypass.
   CRATON_HSM_INTEGRITY_BYPASS: unsafe-dev-only
 
