@@ -22,4 +22,5 @@ craton_hsm_audit.jsonl.*
 node_modules/
 bun.lock
 
+# Internal company documentation
 docs/internal
